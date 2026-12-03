@@ -11,6 +11,7 @@ from typing import Any
 from ai_production_pipeline_studio.director import (
     DirectorPlanStatus,
     ProductionPlan,
+    ShotStatus,
 )
 from ai_production_pipeline_studio.tasks import (
     VALID_TRANSITIONS,
@@ -296,6 +297,120 @@ class TaskStore:
                 """,
                 (plan.status.value, now, plan.model_dump_json(), plan.plan_id),
             )
+
+    def regenerate_director_shot(
+        self,
+        plan_id: str,
+        shot_id: str,
+        task: ProductionTask,
+    ) -> ProductionPlan:
+        """Replace one finished shot's task, keeping earlier takes and final videos."""
+        finished = {TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED}
+        if task.status is not TaskStatus.PENDING:
+            raise ValueError("A regenerated shot task must start in pending state.")
+        prompt = (task.positive_prompt or "").strip()
+        if not prompt:
+            raise ValueError("A shot prompt cannot be empty.")
+
+        now = datetime.now(timezone.utc).isoformat()
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT plan_json FROM director_plans WHERE plan_id = ?", (plan_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Unknown director plan: {plan_id}")
+            plan = ProductionPlan.model_validate_json(row["plan_json"])
+            shot = next((item for item in plan.shots if item.shot_id == shot_id), None)
+            if shot is None:
+                raise KeyError(f"Unknown director shot: {shot_id}")
+            if shot.task_id is None:
+                raise ValueError("Approve the plan before regenerating individual shots.")
+
+            def stored_task(task_id: str) -> ProductionTask | None:
+                found = connection.execute(
+                    "SELECT task_json FROM tasks WHERE task_id = ?", (task_id,)
+                ).fetchone()
+                return ProductionTask.model_validate_json(found["task_json"]) if found else None
+
+            previous = stored_task(shot.task_id)
+            if previous is None or previous.status not in finished:
+                raise ValueError("Wait for this shot's current render to finish, or cancel it.")
+            if plan.assembly_task_id is not None:
+                assembly = stored_task(plan.assembly_task_id)
+                if assembly is not None and assembly.status not in finished:
+                    raise ValueError("Wait for final-video assembly to finish, or cancel it.")
+            if task.kind is not previous.kind:
+                raise ValueError("A regenerated shot must keep its image or video output type.")
+            if task.kind is TaskKind.COMFYUI_VIDEO_GENERATION and (
+                task.expected_frame_count != shot.duration_frames
+                or task.expected_frame_rate_numerator != plan.frame_rate_numerator
+                or task.expected_frame_rate_denominator != plan.frame_rate_denominator
+            ):
+                raise ValueError("The video task must match the shot's frame count and rate.")
+
+            new_shot = shot.model_copy(
+                update={
+                    "task_id": task.task_id,
+                    "previous_task_ids": [*shot.previous_task_ids, shot.task_id],
+                    "status": ShotStatus.QUEUED,
+                    "generated_assets": [],
+                    "prompt": prompt,
+                    "negative_prompt": task.negative_prompt or "",
+                    "prompt_version": shot.prompt_version + (prompt != shot.prompt),
+                }
+            )
+            final_videos = list(plan.previous_final_videos)
+            if plan.final_video_path is not None:
+                final_videos.append(plan.final_video_path)
+            updated = plan.model_copy(
+                update={
+                    "status": DirectorPlanStatus.QUEUED,
+                    "shots": [new_shot if item.shot_id == shot_id else item for item in plan.shots],
+                    "generation_jobs": [
+                        job.model_copy(
+                            update={"task_id": task.task_id, "status": "queued", "prompt": prompt}
+                        )
+                        if job.shot_id == shot_id
+                        else job
+                        for job in plan.generation_jobs
+                    ],
+                    "assembly_task_id": None,
+                    "final_video_path": None,
+                    "previous_final_videos": final_videos,
+                    "validation_checks": [
+                        check for check in plan.validation_checks if check.name != "final_video"
+                    ],
+                }
+            )
+            connection.execute(
+                """
+                INSERT INTO tasks (task_id, title, status, created_at, task_json)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    task.task_id,
+                    task.title,
+                    task.status.value,
+                    task.created_at.isoformat(),
+                    task.model_dump_json(),
+                ),
+            )
+            connection.execute(
+                """
+                INSERT INTO task_events (task_id, created_at, event_type, message)
+                VALUES (?, ?, 'created', ?)
+                """,
+                (task.task_id, now, f"Regenerating {shot_id} of Director plan {plan_id}."),
+            )
+            connection.execute(
+                """
+                UPDATE director_plans SET status = ?, updated_at = ?, plan_json = ?
+                WHERE plan_id = ?
+                """,
+                (updated.status.value, now, updated.model_dump_json(), plan_id),
+            )
+        return updated
 
     def queue_director_assembly(self, plan: ProductionPlan, task: ProductionTask) -> None:
         if task.kind is not TaskKind.VIDEO_ASSEMBLY or task.director_plan_id != plan.plan_id:

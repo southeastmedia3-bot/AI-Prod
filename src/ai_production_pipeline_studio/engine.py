@@ -518,7 +518,7 @@ class TaskEngine:
             clips.append((video_paths[0], shot.duration_frames))
 
         output_directory = self.settings.data_dir / "output" / "director" / plan.plan_id
-        output_path = output_directory / f"{plan.plan_id}.mp4"
+        output_path = _next_final_video_path(output_directory, plan.plan_id)
         self.store.transition(
             task.task_id,
             TaskStatus.READY,
@@ -973,6 +973,16 @@ class TaskEngine:
     def _notify(self) -> None:
         if self.on_change is not None:
             self.on_change()
+
+
+def _next_final_video_path(directory: Path, plan_id: str) -> Path:
+    """Return an unused final-video name so earlier versions are never overwritten."""
+    candidate = directory / f"{plan_id}.mp4"
+    version = 2
+    while candidate.exists():
+        candidate = directory / f"{plan_id}-v{version}.mp4"
+        version += 1
+    return candidate
 
 
 def _requires_comfyui(task: ProductionTask) -> bool:

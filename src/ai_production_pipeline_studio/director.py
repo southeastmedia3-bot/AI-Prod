@@ -85,6 +85,7 @@ class ShotPlan(BaseModel):
     generated_assets: list[str] = Field(default_factory=list)
     acceptance_criteria: list[str] = Field(min_length=1)
     task_id: str | None = None
+    previous_task_ids: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def frame_range_matches_duration(self) -> ShotPlan:
@@ -210,6 +211,7 @@ class ProductionPlan(BaseModel):
     visual_beats: list[TimedVisualBeat] = Field(default_factory=list)
     assembly_task_id: str | None = None
     final_video_path: str | None = None
+    previous_final_videos: list[str] = Field(default_factory=list)
     soundtrack_path: str | None = None
     voiceover_segments: list[VoiceoverSegment] = Field(default_factory=list)
     music_and_sfx: list[MusicAndSfxCue] = Field(default_factory=list)

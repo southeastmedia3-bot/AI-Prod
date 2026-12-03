@@ -31,24 +31,26 @@ Regression tests are in `tests/test_phase0_regressions.py` and
 
 ## Open, in suggested order
 
-1. First git commit (nothing is committed yet).
-2. Regenerate a single completed shot with a new seed or edited prompt.
-3. Negative-prompt field in the AI Director.
-4. Cap or split long shots; the planner can request 9 s or more in one generation.
-5. Basic planner writes "Storyboard still" into video prompts.
-6. Tasks waiting for ComfyUI never resume; one slow status poll fails a job.
-7. Automated clip quality checks. Mean brightness alone is not enough: a good
+Done since the first commit: single-shot regeneration with a negative-prompt field
+(see `AI_DIRECTOR.md`), and a scrollable Director panel, which lowered the window
+minimum from 1374x1017 to about 1130x735.
+
+1. Cap or split long shots; the planner can request 9 s or more in one generation.
+2. Choose draft or full quality in the Director.
+3. Basic planner writes "Storyboard still" into video prompts.
+4. Tasks waiting for ComfyUI never resume; one slow status poll fails a job.
+5. Automated clip quality checks. Mean brightness alone is not enough: a good
    low-key shot measured as dark as unusable ones.
-8. Titles, end card, transitions, voiceover, subtitles.
-9. Window needs at least 1374x1017.
-10. Graph: blur and grade are far too slow for full-size images; grade can crash with
-    negative brightness plus gamma; Write Video exports a single frame and overwrites.
-11. Recovery skips tasks older than the newest 1000.
-12. Qwen API key is stored in plain text.
-13. 14 lint findings, formatting, partly stale or corrupted files in `docs/`,
+6. Titles, end card, transitions, voiceover, subtitles.
+7. No in-app browser for earlier takes or earlier final videos.
+8. Graph: blur and grade are far too slow for full-size images; grade can crash with
+   negative brightness plus gamma; Write Video exports a single frame and overwrites.
+9. Recovery skips tasks older than the newest 1000.
+10. Qwen API key is stored in plain text.
+11. Older lint findings, formatting, partly stale or corrupted files in `docs/`,
     `pytest` and `setuptools` advisories.
-14. Qwen-Image diffusion model and text encoder are not installed.
-15. The campaign script is located relative to the source tree, which blocks packaging.
+12. Qwen-Image diffusion model and text encoder are not installed.
+13. The campaign script is located relative to the source tree, which blocks packaging.
 
 ## Generation quality evidence (RTX 3090, Wan2.2 TI2V 5B, 5-second shots)
 

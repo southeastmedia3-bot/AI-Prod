@@ -71,6 +71,18 @@ autonomous film-generation system.
 - Track task status and verified output paths in the saved plan. Double-click
   a shot row to open its first verified output.
 
+## Regenerating one shot
+
+After a shot's render has completed, failed or been cancelled, select it, edit its
+prompt or negative prompt if needed, and use **Regenerate selected shot**. Only that
+shot is queued again, with a new seed and the currently configured workflow for the
+plan's output type. An empty negative prompt keeps the workflow's own default.
+
+Earlier takes and final videos stay on disk and are listed in the plan JSON
+(`previous_task_ids`, `previous_final_videos`). A regenerated plan must be reviewed
+and assembled again; the new final video gets a `-v2`, `-v3`, ... suffix. A shot
+cannot be regenerated while it is still rendering or while assembly is active.
+
 ## Workspace model profiles
 
 The local image pilot is `config/qwen_image_fp8_api.json`. Its ComfyUI node

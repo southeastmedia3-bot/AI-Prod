@@ -37,6 +37,7 @@ from ai_production_pipeline_studio.config import AppSettings
 from ai_production_pipeline_studio.director import (
     DirectorPlanStatus,
     ProductionPlan,
+    ShotPlan,
     ShotStatus,
     build_production_plan,
 )
@@ -112,7 +113,7 @@ class DirectorPanel(QWidget):
         self.wake_engine = wake_engine
         self.current_plan_id: str | None = None
         self._selected_shot_id: str | None = None
-        self._loaded_prompt: tuple[str, str, str] | None = None
+        self._loaded_prompt: tuple[str, str, str, str] | None = None
         self._preflight_block: tuple[str, str, str] | None = None
         self._workflow_configured = False
         self.action_registry = action_registry
@@ -250,6 +251,7 @@ class DirectorPanel(QWidget):
             ["Shot", "Frames", "Duration", "Shot prompt", "Job state"]
         )
         self.shot_table.horizontalHeader().setStretchLastSection(True)
+        self.shot_table.setMinimumHeight(150)  # Keep several shots visible when scrolled.
         self.shot_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         if action_registry is None:
             self.shot_table.currentCellChanged.connect(self._select_shot)
@@ -270,6 +272,20 @@ class DirectorPanel(QWidget):
             "Select a shot to review or edit its generation prompt."
         )
         self.prompt_editor.setMaximumHeight(90)
+        self.negative_prompt_editor = QLineEdit()
+        self.negative_prompt_editor.setPlaceholderText(
+            "Negative prompt (optional; leave empty to keep the workflow's default)"
+        )
+        self.regenerate_button = QPushButton("Regenerate selected shot")
+        self._wire_button(
+            self.regenerate_button,
+            "director.regenerate_shot",
+            "Regenerate selected shot",
+            self._regenerate_selected_shot,
+            "tests/test_shot_regeneration.py::test_regenerating_one_shot_keeps_earlier_work",
+            "Queues a new take of only this shot with a new seed; earlier files are kept.",
+            preconditions=("The selected shot's current render has finished.",),
+        )
         self.save_prompt_button = QPushButton("Save selected shot prompt")
         self._wire_button(
             self.save_prompt_button,
@@ -334,9 +350,11 @@ class DirectorPanel(QWidget):
         shot_layout = QVBoxLayout(shot_panel)
         shot_layout.addWidget(self.shot_table, 1)
         shot_layout.addWidget(self.prompt_editor)
+        shot_layout.addWidget(self.negative_prompt_editor)
         shot_layout.addLayout(soundtrack_row)
         shot_actions = QHBoxLayout()
         shot_actions.addWidget(self.save_prompt_button)
+        shot_actions.addWidget(self.regenerate_button)
         shot_actions.addWidget(self.open_output_button)
         shot_actions.addWidget(self.open_final_button)
         shot_layout.addLayout(shot_actions)
@@ -401,6 +419,13 @@ class DirectorPanel(QWidget):
                     "Edit selected shot prompt",
                     "Updates the visible selected-shot prompt draft.",
                 ),
+                (
+                    "director.input.shot_negative_prompt",
+                    self.negative_prompt_editor,
+                    self.negative_prompt_editor.textChanged,
+                    "Edit selected shot negative prompt",
+                    "Updates the visible selected-shot negative prompt draft.",
+                ),
             ):
                 register_input(
                     action_registry,
@@ -451,6 +476,8 @@ class DirectorPanel(QWidget):
             return widget.currentText()
         if isinstance(widget, QSpinBox):
             return str(widget.value())
+        if isinstance(widget, QLineEdit):
+            return widget.text()
         return widget.objectName()
 
     def _record_selected_plan(self) -> str:
@@ -690,8 +717,10 @@ class DirectorPanel(QWidget):
         if plan_id is None:
             self.shot_table.setRowCount(0)
             self.prompt_editor.clear()
+            self.negative_prompt_editor.clear()
             self._loaded_prompt = None
             self.save_prompt_button.setEnabled(False)
+            self.regenerate_button.setEnabled(False)
             self.soundtrack_path.clear()
             self.select_soundtrack_button.setEnabled(False)
             self.clear_soundtrack_button.setEnabled(False)
@@ -721,7 +750,12 @@ class DirectorPanel(QWidget):
                 f"{shot.start_frame}–{shot.end_frame - 1}",
                 f"{shot.duration_frames} frames ({start}–{end})",
                 shot.prompt.splitlines()[0],
-                shot.status.value,
+                shot.status.value
+                + (
+                    f" (take {len(shot.previous_task_ids) + 1})"
+                    if shot.previous_task_ids
+                    else ""
+                ),
             )
             for column, value in enumerate(values):
                 item = QTableWidgetItem(value)
@@ -737,7 +771,9 @@ class DirectorPanel(QWidget):
             self._select_shot(selected_row, 0, -1, -1)
         else:
             self.prompt_editor.clear()
+            self.negative_prompt_editor.clear()
             self.save_prompt_button.setEnabled(False)
+            self.regenerate_button.setEnabled(False)
             self.open_output_button.setEnabled(False)
         if plan.final_video_path is not None:
             final_video = Path(plan.final_video_path)
@@ -810,15 +846,86 @@ class DirectorPanel(QWidget):
             return
         shot = plan.shots[row]
         self._selected_shot_id = shot.shot_id
-        loaded = (plan.plan_id, shot.shot_id, shot.prompt)
+        loaded = (plan.plan_id, shot.shot_id, shot.prompt, shot.negative_prompt)
         # Reload only for another shot or a changed saved prompt, so refreshes keep edits.
         if self._loaded_prompt != loaded:
             self.prompt_editor.setPlainText(shot.prompt)
+            self.negative_prompt_editor.setText(shot.negative_prompt)
+            self.negative_prompt_editor.setCursorPosition(0)
             self._loaded_prompt = loaded
         self.open_output_button.setEnabled(
             bool(shot.generated_assets)
             and all(Path(asset).is_file() for asset in shot.generated_assets)
         )
+        blocker = self._regeneration_blocker(plan, shot)
+        self.regenerate_button.setEnabled(blocker is None)
+        self.regenerate_button.setToolTip(
+            blocker or "Render only this shot again with a new seed; earlier files are kept."
+        )
+
+    def _regeneration_blocker(self, plan: ProductionPlan, shot: ShotPlan) -> str | None:
+        finished = {TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED}
+        if shot.task_id is None:
+            return "Approve the plan before regenerating individual shots."
+        task = self.store.get_task(shot.task_id)
+        if task is None or task.status not in finished:
+            return "Wait for this shot's current render to finish, or cancel it."
+        if plan.assembly_task_id is not None:
+            assembly = self.store.get_task(plan.assembly_task_id)
+            if assembly is not None and assembly.status not in finished:
+                return "Wait for final-video assembly to finish, or cancel it."
+        return None
+
+    def _regenerate_selected_shot(self) -> None:
+        if self.current_plan_id is None or self._selected_shot_id is None:
+            return
+        shot_id = self._selected_shot_id
+        prompt = self.prompt_editor.toPlainText().strip()
+        negative = self.negative_prompt_editor.text().strip()
+        try:
+            plan = self.store.get_director_plan(self.current_plan_id)
+            if plan is None:
+                raise KeyError(f"Unknown director plan: {self.current_plan_id}")
+            shot = next(item for item in plan.shots if item.shot_id == shot_id)
+            blocker = self._regeneration_blocker(plan, shot)
+            if blocker is not None:
+                raise ValueError(blocker)
+            if not prompt:
+                raise ValueError("A shot prompt cannot be empty.")
+            job = next(item for item in plan.generation_jobs if item.shot_id == shot_id)
+            output_type: WorkflowOutput = "video" if job.task == "video_clip" else "image"
+            workflow = workflow_for_output(self.settings_provider(), output_type)
+            if workflow is None or not workflow.is_file():
+                raise ValueError(f"Configure a ComfyUI {output_type} workflow first.")
+            spec = load_workflow_spec(workflow)
+            if spec.output_type != output_type:
+                raise ValueError(
+                    f"Selected workflow produces {spec.output_type}, not {output_type} output."
+                )
+            if negative and spec.negative_prompt is None:
+                raise ValueError("The selected workflow has no negative-prompt input.")
+        except (ComfyUIConnectionError, OSError, sqlite3.Error, KeyError, ValueError) as exc:
+            QMessageBox.warning(self, "Cannot regenerate this shot", str(exc))
+            return
+        answer = QMessageBox.question(
+            self,
+            "Regenerate shot",
+            f"Render a new take of '{shot.title}' using:\n{workflow}\n\n"
+            "Earlier takes and final videos stay on disk. The final video must be "
+            "assembled again afterwards. Continue?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        task = _shot_task(plan, shot, output_type, prompt, negative or None)
+        try:
+            self.store.regenerate_director_shot(plan.plan_id, shot_id, task)
+        except (sqlite3.Error, KeyError, ValueError, ValidationError) as exc:
+            QMessageBox.warning(self, "Cannot regenerate this shot", str(exc))
+            return
+        self.wake_engine()
+        self.refresh_plan_picker(select_plan_id=plan.plan_id)
 
     def _save_selected_prompt(self) -> None:
         if self.current_plan_id is None or self._selected_shot_id is None:
@@ -839,9 +946,14 @@ class DirectorPanel(QWidget):
                 raise ValueError("Prompts can only be edited before shot jobs are queued.")
             if len(prompt) > 20_000:
                 raise ValueError("Shot prompts must be 20,000 characters or fewer.")
+            negative = self.negative_prompt_editor.text().strip()
             updated_shots = [
                 shot.model_copy(
-                    update={"prompt": prompt, "prompt_version": shot.prompt_version + 1}
+                    update={
+                        "prompt": prompt,
+                        "negative_prompt": negative,
+                        "prompt_version": shot.prompt_version + 1,
+                    }
                 )
                 if shot.shot_id == self._selected_shot_id
                 else shot
@@ -1038,33 +1150,14 @@ class DirectorPanel(QWidget):
 
         tasks: list[ProductionTask] = []
         shot_task_ids: dict[str, str] = {}
-        task_kind = (
-            TaskKind.COMFYUI_VIDEO_GENERATION
-            if output_type == "video"
-            else TaskKind.COMFYUI_GENERATION
-        )
         for shot in plan.shots:
-            task = ProductionTask(
-                title=f"[Director] {shot.title}"[:200],
-                description=(
-                    f"AI Director {output_type} output for {shot.shot_id}; timeline frames "
-                    f"{shot.start_frame}–{shot.end_frame - 1} of {plan.target_total_frames}.\n\n"
-                    f"{shot.prompt}"
-                ),
-                kind=task_kind,
-                positive_prompt=shot.prompt,
-                negative_prompt=(
-                    shot.negative_prompt or None
-                    if spec.negative_prompt is not None
-                    else None
-                ),
-                expected_frame_count=shot.duration_frames if output_type == "video" else None,
-                expected_frame_rate_numerator=(
-                    plan.frame_rate_numerator if output_type == "video" else None
-                ),
-                expected_frame_rate_denominator=(
-                    plan.frame_rate_denominator if output_type == "video" else None
-                ),
+            negative = shot.negative_prompt or None
+            task = _shot_task(
+                plan,
+                shot,
+                output_type,
+                shot.prompt,
+                negative if spec.negative_prompt is not None else None,
             )
             tasks.append(task)
             shot_task_ids[shot.shot_id] = task.task_id
@@ -1383,6 +1476,31 @@ class DirectorPanel(QWidget):
             return
         if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(output))):
             QMessageBox.warning(self, "Could not open final video", str(output))
+
+
+def _shot_task(
+    plan: ProductionPlan,
+    shot: ShotPlan,
+    output_type: WorkflowOutput,
+    prompt: str,
+    negative_prompt: str | None,
+) -> ProductionTask:
+    """Build the generation task for one take of one shot."""
+    is_video = output_type == "video"
+    return ProductionTask(
+        title=f"[Director] {shot.title}"[:200],
+        description=(
+            f"AI Director {output_type} output for {shot.shot_id}; timeline frames "
+            f"{shot.start_frame}–{shot.end_frame - 1} of {plan.target_total_frames}.\n\n"
+            f"{prompt}"
+        )[:20_000],
+        kind=TaskKind.COMFYUI_VIDEO_GENERATION if is_video else TaskKind.COMFYUI_GENERATION,
+        positive_prompt=prompt,
+        negative_prompt=negative_prompt,
+        expected_frame_count=shot.duration_frames if is_video else None,
+        expected_frame_rate_numerator=plan.frame_rate_numerator if is_video else None,
+        expected_frame_rate_denominator=plan.frame_rate_denominator if is_video else None,
+    )
 
 
 def _is_editable(plan: ProductionPlan) -> bool:

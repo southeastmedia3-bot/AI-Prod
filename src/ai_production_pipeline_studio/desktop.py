@@ -48,6 +48,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
@@ -975,7 +976,10 @@ class StudioWindow(QMainWindow):
         workflow_tabs.addTab(QWidget(), "Editing")
         workflow_tabs.addTab(QWidget(), "Roto/Paint")
         workflow_tabs.addTab(QWidget(), "3D")
-        workflow_tabs.addTab(self.director_panel, "AI Director")
+        director_scroll = QScrollArea()  # The panel is taller than many laptop screens.
+        director_scroll.setWidgetResizable(True)
+        director_scroll.setWidget(self.director_panel)
+        workflow_tabs.addTab(director_scroll, "AI Director")
         for index, reason in (
             (1, "Editing timeline tools are not implemented."),
             (2, "Roto and paint tools are not implemented."),
