@@ -1,0 +1,279 @@
+from __future__ import annotations
+
+import ipaddress
+import json
+import urllib.error
+import urllib.request
+from urllib.parse import urlsplit
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from ai_production_pipeline_studio.director import ProductionPlan, SelectedModel
+
+_MAX_RESPONSE_BYTES = 1_000_000
+_MAX_QWEN_SHOTS = 100
+
+
+class _CreativeScene(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    scene_id: str
+    title: str = Field(min_length=1, max_length=200)
+    visual_purpose: str = Field(min_length=1, max_length=2000)
+
+
+class _CreativeShot(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    shot_id: str
+    scene_id: str
+    title: str = Field(min_length=1, max_length=200)
+    visual_purpose: str = Field(min_length=1, max_length=2000)
+    shot_size: str = Field(min_length=1, max_length=100)
+    camera_movement: str = Field(min_length=1, max_length=200)
+    prompt: str = Field(min_length=1, max_length=20_000)
+    negative_prompt: str = Field(default="", max_length=20_000)
+    continuity_notes: str = Field(default="", max_length=2000)
+    acceptance_criteria: list[str] = Field(min_length=1, max_length=10)
+
+
+class _CreativePlan(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    style_bible: str = Field(min_length=1, max_length=4000)
+    character_bible: str = Field(min_length=1, max_length=4000)
+    product_location_bible: str = Field(min_length=1, max_length=4000)
+    scenes: list[_CreativeScene] = Field(min_length=1, max_length=_MAX_QWEN_SHOTS)
+    shots: list[_CreativeShot] = Field(min_length=1, max_length=_MAX_QWEN_SHOTS)
+
+
+def create_qwen_shot_plan(
+    plan: ProductionPlan,
+    *,
+    base_url: str,
+    model: str,
+    timeout_seconds: float,
+    api_key: str = "",
+) -> ProductionPlan:
+    """Enrich a validated plan using an OpenAI-compatible local Qwen endpoint."""
+    base_url = _validate_local_base_url(base_url)
+    if len(plan.shots) > _MAX_QWEN_SHOTS:
+        raise ValueError(
+            f"Qwen planning supports at most {_MAX_QWEN_SHOTS} shots per request; "
+            "shorten the target duration."
+        )
+
+    expected_scene_ids = [scene.scene_id for scene in plan.scenes]
+    expected_shots = [
+        {
+            "shot_id": shot.shot_id,
+            "scene_id": shot.scene_id,
+            "visual_beat_id": shot.visual_beat_id,
+            "visual_purpose": shot.visual_purpose,
+            "start_frame": shot.start_frame,
+            "end_frame": shot.end_frame,
+            "duration_frames": shot.duration_frames,
+        }
+        for shot in plan.shots
+    ]
+    request_payload = {
+        "model": model,
+        "temperature": 0.4,
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "production_shot_plan",
+                "schema": _CreativePlan.model_json_schema(),
+            },
+        },
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "You are a film pre-production assistant. Return only a JSON object "
+                    "matching the requested structure. Do not invent product, character, "
+                    "brand, location, or technical facts absent from the brief. Create "
+                    "coherent visual beats and image-generation prompts. Keep every "
+                    "provided scene_id and shot_id unchanged and use each exactly once. "
+                    "Honor each shot's provided visual_beat_id and visual_purpose. "
+                    "Do not merge, reorder, reinterpret, or omit explicit timed beats. "
+                    "Do not change timing, duration, or frame ranges."
+                ),
+            },
+            {
+                "role": "user",
+                "content": json.dumps(
+                    {
+                        "brief": plan.project_brief,
+                        "deliverable": plan.deliverable,
+                        "duration_seconds": plan.target_duration_seconds,
+                        "frame_rate": plan.target_frame_rate,
+                        "resolution": plan.resolution,
+                        "scene_ids_in_order": expected_scene_ids,
+                        "shots_in_order": expected_shots,
+                        "required_output": {
+                            "style_bible": "string",
+                            "character_bible": "string",
+                            "product_location_bible": "string",
+                            "scenes": [
+                                {
+                                    "scene_id": "existing scene id",
+                                    "title": "string",
+                                    "visual_purpose": "string",
+                                }
+                            ],
+                            "shots": [
+                                {
+                                    "shot_id": "existing shot id",
+                                    "scene_id": "existing scene id",
+                                    "title": "string",
+                                    "visual_purpose": "string",
+                                    "shot_size": "string",
+                                    "camera_movement": "string",
+                                    "prompt": "string",
+                                    "negative_prompt": "string",
+                                    "continuity_notes": "string",
+                                    "acceptance_criteria": ["string"],
+                                }
+                            ],
+                        },
+                    },
+                    ensure_ascii=True,
+                ),
+            },
+        ],
+    }
+    endpoint = f"{base_url.rstrip('/')}/chat/completions"
+    headers = {"Content-Type": "application/json"}
+    if api_key.strip():
+        headers["Authorization"] = f"Bearer {api_key.strip()}"
+    request = urllib.request.Request(
+        endpoint,
+        data=json.dumps(request_payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout_seconds) as response:
+            response_body = response.read(_MAX_RESPONSE_BYTES + 1)
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"Qwen endpoint returned HTTP {exc.code}: {exc.reason}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Could not reach the configured Qwen endpoint: {exc.reason}") from exc
+    except TimeoutError as exc:
+        raise RuntimeError("The configured Qwen endpoint timed out.") from exc
+
+    if len(response_body) > _MAX_RESPONSE_BYTES:
+        raise ValueError("Qwen response exceeded the 1 MB safety limit.")
+    try:
+        api_response = json.loads(response_body)
+        content = api_response["choices"][0]["message"]["content"]
+    except (json.JSONDecodeError, KeyError, IndexError, TypeError) as exc:
+        raise ValueError("Qwen endpoint returned an invalid chat-completions response.") from exc
+    if not isinstance(content, str):
+        raise TypeError("Qwen response content must be a JSON string.")
+    try:
+        creative = _CreativePlan.model_validate_json(content)
+    except ValueError as exc:
+        raise ValueError(f"Qwen response did not match the shot-plan schema: {exc}") from exc
+
+    if [scene.scene_id for scene in creative.scenes] != expected_scene_ids:
+        raise ValueError("Qwen response must preserve scene IDs and their order.")
+    if [shot.shot_id for shot in creative.shots] != [shot.shot_id for shot in plan.shots]:
+        raise ValueError("Qwen response must preserve shot IDs and their order.")
+    current_shots = {shot.shot_id: shot for shot in plan.shots}
+    for generated in creative.shots:
+        if generated.scene_id != current_shots[generated.shot_id].scene_id:
+            raise ValueError("Qwen response changed a shot's scene assignment.")
+
+    generated_shots = {shot.shot_id: shot for shot in creative.shots}
+    updated_shots = [
+        shot.model_copy(
+            update={
+                "title": generated_shots[shot.shot_id].title,
+                "visual_purpose": generated_shots[shot.shot_id].visual_purpose,
+                "shot_size": generated_shots[shot.shot_id].shot_size,
+                "camera_movement": generated_shots[shot.shot_id].camera_movement,
+                "prompt": generated_shots[shot.shot_id].prompt,
+                "negative_prompt": generated_shots[shot.shot_id].negative_prompt,
+                "continuity_notes": generated_shots[shot.shot_id].continuity_notes,
+                "acceptance_criteria": generated_shots[shot.shot_id].acceptance_criteria,
+                "model_rationale": (
+                    f"Creative shot plan generated by local Qwen-compatible model {model}. "
+                    "Video-generation capability has not been verified."
+                ),
+            }
+        )
+        for shot in plan.shots
+    ]
+    updated_scenes = [
+        scene.model_copy(
+            update={
+                "title": creative.scenes[index].title,
+                "visual_purpose": creative.scenes[index].visual_purpose,
+            }
+        )
+        for index, scene in enumerate(plan.scenes)
+    ]
+    updated_jobs = [
+        job.model_copy(update={"prompt": generated_shots[job.shot_id].prompt})
+        for job in plan.generation_jobs
+    ]
+    updated_models = [
+        selected
+        for selected in plan.selected_models
+        if selected.task != "creative_shot_planning"
+    ]
+    updated_models.append(
+        SelectedModel(
+            provider="OpenAI-compatible local API",
+            model=model,
+            task="creative_shot_planning",
+            availability="configured",
+            rationale="Shot descriptions were generated by the configured local endpoint.",
+        )
+    )
+    updated_assumptions = [
+        assumption
+        for assumption in plan.assumptions_and_unknowns
+        if "first-pass storyboard plan is deterministic" not in assumption
+    ]
+    updated_assumptions.append(
+        "Creative shot descriptions were generated by the configured local Qwen-compatible "
+        "model; exact frame allocation remains deterministic."
+    )
+    return plan.model_copy(
+        update={
+            "style_bible": creative.style_bible,
+            "character_bible": creative.character_bible,
+            "product_location_bible": creative.product_location_bible,
+            "scenes": updated_scenes,
+            "shots": updated_shots,
+            "generation_jobs": updated_jobs,
+            "selected_models": updated_models,
+            "assumptions_and_unknowns": updated_assumptions,
+        }
+    )
+
+
+def _validate_local_base_url(value: str) -> str:
+    parsed = urlsplit(value)
+    if parsed.scheme != "http" or not parsed.hostname:
+        raise ValueError("Qwen must use an http URL on a loopback host.")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Qwen URL contains an invalid port.") from exc
+    if port is not None and not 1 <= port <= 65535:
+        raise ValueError("Qwen port must be between 1 and 65535.")
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise ValueError("Qwen URL must not contain credentials, query, or fragment.")
+    hostname = parsed.hostname.lower()
+    if hostname != "localhost":
+        try:
+            address = ipaddress.ip_address(hostname)
+        except ValueError as exc:
+            raise ValueError("Qwen must bind to localhost or a loopback IP.") from exc
+        if not address.is_loopback:
+            raise ValueError("Qwen must bind to localhost or a loopback IP.")
+    return value.rstrip("/")

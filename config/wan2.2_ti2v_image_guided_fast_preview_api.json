@@ -1,0 +1,127 @@
+{
+  "workflow": {
+    "37": {
+      "class_type": "UNETLoader",
+      "inputs": {
+        "unet_name": "wan2.2_ti2v_5B_fp16.safetensors",
+        "weight_dtype": "default"
+      }
+    },
+    "38": {
+      "class_type": "CLIPLoader",
+      "inputs": {
+        "clip_name": "umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+        "type": "wan",
+        "device": "default"
+      }
+    },
+    "39": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "wan2.2_vae.safetensors"
+      }
+    },
+    "48": {
+      "class_type": "ModelSamplingSD3",
+      "inputs": {
+        "model": ["37", 0],
+        "shift": 8
+      }
+    },
+    "59": {
+      "class_type": "LoadImage",
+      "inputs": {
+        "image": "headphones-cg-reference.png"
+      }
+    },
+    "55": {
+      "class_type": "Wan22ImageToVideoLatent",
+      "inputs": {
+        "vae": ["39", 0],
+        "width": 640,
+        "height": 352,
+        "length": 49,
+        "batch_size": 1,
+        "start_image": ["59", 0]
+      }
+    },
+    "6": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "text": "Cinematic premium wireless headphones commercial. Preserve the exact same headphone design, silhouette, earcup size, headband curve, dark satin graphite material and titanium earcup trim shown in the starting image. One continuous product shot, controlled studio lighting, realistic machined surfaces, elegant restrained camera motion, clean dark blue studio background.",
+        "clip": ["38", 0]
+      }
+    },
+    "7": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "text": "different headphones, changed product silhouette, missing earcup, extra earcup, bent headband, warped geometry, duplicated product, blurry, flicker, jitter, extreme camera movement, text, logo, watermark",
+        "clip": ["38", 0]
+      }
+    },
+    "3": {
+      "class_type": "KSampler",
+      "inputs": {
+        "model": ["48", 0],
+        "positive": ["6", 0],
+        "negative": ["7", 0],
+        "latent_image": ["55", 0],
+        "seed": 898471028164125,
+        "steps": 8,
+        "cfg": 5,
+        "sampler_name": "uni_pc",
+        "scheduler": "simple",
+        "denoise": 1
+      }
+    },
+    "8": {
+      "class_type": "VAEDecode",
+      "inputs": {
+        "samples": ["3", 0],
+        "vae": ["39", 0]
+      }
+    },
+    "57": {
+      "class_type": "CreateVideo",
+      "inputs": {
+        "images": ["8", 0],
+        "fps": 24
+      }
+    },
+    "58": {
+      "class_type": "SaveVideo",
+      "inputs": {
+        "video": ["57", 0],
+        "filename_prefix": "wan22_image_guided_preview/shot",
+        "format": "mp4",
+        "format.codec": "h264"
+      }
+    }
+  },
+  "prompt_inputs": {
+    "positive": {
+      "node_id": "6",
+      "input": "text"
+    },
+    "negative": {
+      "node_id": "7",
+      "input": "text"
+    }
+  },
+  "output_type": "video",
+  "seed_input": {
+    "node_id": "3",
+    "input": "seed"
+  },
+  "generation_frame_rate": 24,
+  "video_inputs": {
+    "frame_count": {
+      "node_id": "55",
+      "input": "length"
+    },
+    "frame_rate": {
+      "node_id": "57",
+      "input": "fps"
+    }
+  }
+}

@@ -1,0 +1,1397 @@
+from __future__ import annotations
+
+import logging
+import sqlite3
+from collections.abc import Callable
+from fractions import Fraction
+from pathlib import Path
+
+from pydantic import ValidationError
+from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QUrl, Signal
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QFileDialog,
+    QFormLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QSpinBox,
+    QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ai_production_pipeline_studio.actions import (
+    ActionRegistry,
+    register_button,
+    register_input,
+)
+from ai_production_pipeline_studio.config import AppSettings
+from ai_production_pipeline_studio.director import (
+    DirectorPlanStatus,
+    ProductionPlan,
+    ShotStatus,
+    build_production_plan,
+)
+from ai_production_pipeline_studio.integrations.comfyui import (
+    ComfyUIConnectionError,
+    load_workflow_spec,
+)
+from ai_production_pipeline_studio.media import probe_media_file, validate_media_tool
+from ai_production_pipeline_studio.model_routing import (
+    WorkflowOutput,
+    uses_legacy_workflow_route,
+    workflow_for_output,
+)
+from ai_production_pipeline_studio.qwen import create_qwen_shot_plan
+from ai_production_pipeline_studio.storage import TaskStore
+from ai_production_pipeline_studio.tasks import ProductionTask, TaskKind, TaskStatus
+
+logger = logging.getLogger(__name__)
+
+
+class _QwenPlanSignals(QObject):
+    completed = Signal(object, str)
+
+
+class _QwenPlanWorker(QRunnable):
+    def __init__(
+        self,
+        plan: ProductionPlan,
+        base_url: str,
+        model: str,
+        timeout_seconds: float,
+        api_key: str = "",
+    ) -> None:
+        super().__init__()
+        self.plan = plan
+        self.base_url = base_url
+        self.model = model
+        self.timeout_seconds = timeout_seconds
+        self.api_key = api_key
+        self.signals = _QwenPlanSignals()
+
+    def run(self) -> None:
+        try:
+            plan = create_qwen_shot_plan(
+                self.plan,
+                base_url=self.base_url,
+                model=self.model,
+                timeout_seconds=self.timeout_seconds,
+                api_key=self.api_key,
+            )
+        except Exception as exc:
+            logger.exception("Local Qwen shot planning failed")
+            self.signals.completed.emit(None, str(exc))
+        else:
+            self.signals.completed.emit(plan, "")
+
+
+class DirectorPanel(QWidget):
+    preflight_requested = Signal(str, str)
+
+    def __init__(
+        self,
+        store: TaskStore,
+        settings_provider: Callable[[], AppSettings],
+        wake_engine: Callable[[], None],
+        parent: QWidget | None = None,
+        *,
+        action_registry: ActionRegistry | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.store = store
+        self.settings_provider = settings_provider
+        self.wake_engine = wake_engine
+        self.current_plan_id: str | None = None
+        self._selected_shot_id: str | None = None
+        self._loaded_prompt: tuple[str, str, str] | None = None
+        self._preflight_block: tuple[str, str, str] | None = None
+        self._workflow_configured = False
+        self.action_registry = action_registry
+        self._thread_pool = QThreadPool.globalInstance()
+        self._qwen_worker: _QwenPlanWorker | None = None
+
+        self.brief = QPlainTextEdit()
+        self.brief.setPlaceholderText(
+            "Describe the film, product, audience, tone and any required visual beats."
+        )
+        self.brief.setMaximumHeight(100)
+        self.deliverable = QComboBox()
+        self.deliverable.addItems(
+            [
+                "Multi-shot video",
+                "Corporate film",
+                "Product advertisement",
+                "Cinematic scene",
+                "Scientific or medical explainer",
+                "Social cutdown",
+            ]
+        )
+        self.duration = QSpinBox()
+        self.duration.setRange(1, 3600)
+        self.duration.setValue(30)
+        self.duration.setSuffix(" seconds")
+        self.frame_rate = QComboBox()
+        for label, numerator, denominator in (
+            ("24 fps", 24, 1),
+            ("25 fps", 25, 1),
+            ("30 fps", 30, 1),
+            ("60 fps", 60, 1),
+            ("23.976 fps (24000/1001)", 24000, 1001),
+        ):
+            self.frame_rate.addItem(label, (numerator, denominator))
+        self.frame_rate.setCurrentIndex(0)
+        self.resolution = QComboBox()
+        for label, width, height in (
+            ("1920 × 1080 (16:9)", 1920, 1080),
+            ("3840 × 2160 (16:9)", 3840, 2160),
+            ("1080 × 1920 (9:16)", 1080, 1920),
+            ("1080 × 1080 (1:1)", 1080, 1080),
+        ):
+            self.resolution.addItem(label, (width, height))
+        self.generation_output = QComboBox()
+        self.generation_output.addItem("Video clips (Wan2.2)", "video")
+        self.generation_output.addItem("Storyboard images (Qwen-Image)", "image")
+        initial_settings = self.settings_provider()
+        initial_output = "video"
+        try:
+            if workflow_for_output(initial_settings, "video") is None:
+                initial_output = "image"
+        except (ComfyUIConnectionError, OSError, ValueError) as exc:
+            logger.warning("Could not classify the configured legacy workflow: %s", exc)
+        self.generation_output.setCurrentIndex(
+            max(0, self.generation_output.findData(initial_output))
+        )
+
+        brief_form = QFormLayout()
+        brief_form.addRow("Production brief", self.brief)
+        brief_form.addRow("Deliverable", self.deliverable)
+        brief_form.addRow("Target duration", self.duration)
+        brief_form.addRow("Frame rate", self.frame_rate)
+        brief_form.addRow("Resolution", self.resolution)
+        brief_form.addRow("Shot output", self.generation_output)
+
+        self.create_button = QPushButton("Create editable plan")
+        self._wire_button(
+            self.create_button,
+            "director.create_plan",
+            "Create editable production plan",
+            self.create_plan,
+            "tests/test_director_ui.py::test_director_panel_creates_and_edits_a_persisted_draft",
+            "Persists a typed shot plan with exact rational frame allocation.",
+        )
+        self.qwen_button = QPushButton("Create shot plan with Qwen")
+        self._wire_button(
+            self.qwen_button,
+            "director.create_qwen_plan",
+            "Create Qwen shot plan",
+            self.create_qwen_plan,
+            "tests/test_director_ui.py::test_qwen_plan_is_generated_asynchronously",
+            "Uses the configured local OpenAI-compatible Qwen endpoint and preserves exact timing.",
+        )
+        self.plan_picker = QComboBox()
+        if action_registry is None:
+            self.plan_picker.currentIndexChanged.connect(self._select_plan)
+        else:
+            register_input(
+                action_registry,
+                self.plan_picker,
+                action_id="director.select_saved_plan",
+                title="Select saved AI Director plan",
+                surface="AI Director",
+                handler=self._record_selected_plan,
+                signal=self.plan_picker.currentIndexChanged,
+                test_id="tests/test_director_ui.py::test_saved_plan_picker_updates_shot_table",
+                expected_result="Loads the selected persisted plan into the shot table and details view.",
+            )
+        self.approve_button = QPushButton("Validate ComfyUI shot workflow")
+        self._wire_button(
+            self.approve_button,
+            "director.approve_storyboard",
+            "Approve and queue ComfyUI shot outputs",
+            self._request_approval,
+            "tests/test_director_ui.py::test_storyboard_approval_requires_live_preflight",
+            "After live ComfyUI workflow validation and explicit consent, queues image or video shot jobs.",
+        )
+        self.assemble_button = QPushButton("Assemble final video")
+        self._wire_button(
+            self.assemble_button,
+            "director.assemble_video",
+            "Assemble final Director video",
+            self._queue_assembly,
+            "tests/test_director_ui.py::test_video_workflow_queues_one_exact_frame_count_task_per_shot",
+            "Queues timeline assembly after all generated video shots pass validation.",
+            preconditions=("Every planned video shot has completed successfully.",),
+        )
+        actions = QHBoxLayout()
+        actions.addWidget(self.create_button)
+        actions.addWidget(self.qwen_button)
+        actions.addWidget(self.plan_picker, 1)
+        actions.addWidget(self.approve_button)
+        actions.addWidget(self.assemble_button)
+
+        self.dependency_status = QLabel()
+        self.dependency_status.setWordWrap(True)
+        self.dependency_status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.generation_output.currentIndexChanged.connect(self.refresh_dependency_status)
+        self.plan_summary = QLabel("Create a plan to see its editable shot breakdown.")
+        self.plan_summary.setWordWrap(True)
+
+        self.shot_table = QTableWidget(0, 5)
+        self.shot_table.setHorizontalHeaderLabels(
+            ["Shot", "Frames", "Duration", "Shot prompt", "Job state"]
+        )
+        self.shot_table.horizontalHeader().setStretchLastSection(True)
+        self.shot_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        if action_registry is None:
+            self.shot_table.currentCellChanged.connect(self._select_shot)
+        else:
+            register_input(
+                action_registry,
+                self.shot_table,
+                action_id="director.select_shot",
+                title="Select planned shot",
+                surface="AI Director shot table",
+                handler=self._select_current_shot,
+                signal=self.shot_table.currentCellChanged,
+                test_id="tests/test_director_ui.py::test_saved_plan_picker_updates_shot_table",
+                expected_result="Loads the shot prompt and status into the inspector.",
+            )
+        self.prompt_editor = QPlainTextEdit()
+        self.prompt_editor.setPlaceholderText(
+            "Select a shot to review or edit its generation prompt."
+        )
+        self.prompt_editor.setMaximumHeight(90)
+        self.save_prompt_button = QPushButton("Save selected shot prompt")
+        self._wire_button(
+            self.save_prompt_button,
+            "director.save_shot_prompt",
+            "Save selected shot prompt",
+            self._save_selected_prompt,
+            "tests/test_director_ui.py::test_director_panel_creates_and_edits_a_persisted_draft",
+            "Persists the selected shot prompt and increments its prompt version.",
+            preconditions=("A draft shot is selected.",),
+        )
+        self.open_output_button = QPushButton("Open selected shot output")
+        self._wire_button(
+            self.open_output_button,
+            "director.open_shot_output",
+            "Open selected shot output",
+            self._open_selected_shot_output,
+            "tests/test_director_ui.py::test_open_storyboard_output",
+            "Opens an existing verified shot output without modifying it.",
+            preconditions=("The selected shot has an existing verified output.",),
+        )
+        self.open_final_button = QPushButton("Open final video")
+        self._wire_button(
+            self.open_final_button,
+            "director.open_final_video",
+            "Open final Director video",
+            self._open_final_video,
+            "tests/test_director_ui.py::test_video_workflow_queues_one_exact_frame_count_task_per_shot",
+            "Opens the validated final video without modifying it.",
+            preconditions=("The Director plan has a validated final video.",),
+        )
+        self.soundtrack_path = QLineEdit()
+        self.soundtrack_path.setReadOnly(True)
+        self.soundtrack_path.setPlaceholderText("Optional music file (AAC, MP3, WAV, or other FFmpeg audio)")
+        self.select_soundtrack_button = QPushButton("Select soundtrack…")
+        self._wire_button(
+            self.select_soundtrack_button,
+            "director.select_soundtrack",
+            "Select optional soundtrack",
+            self._select_soundtrack,
+            "tests/test_director_ui.py::test_soundtrack_selection_is_persisted",
+            "Validates and persists an optional audio source for final assembly.",
+            preconditions=("A Director plan is selected and assembly has not been queued.",),
+        )
+        self.clear_soundtrack_button = QPushButton("Clear")
+        self._wire_button(
+            self.clear_soundtrack_button,
+            "director.clear_soundtrack",
+            "Clear optional soundtrack",
+            self._clear_soundtrack,
+            "tests/test_director_ui.py::test_soundtrack_selection_is_persisted",
+            "Removes the selected optional audio source from the plan.",
+        )
+        soundtrack_row = QHBoxLayout()
+        soundtrack_row.addWidget(self.soundtrack_path, 1)
+        soundtrack_row.addWidget(self.select_soundtrack_button)
+        soundtrack_row.addWidget(self.clear_soundtrack_button)
+        self.plan_details = QPlainTextEdit()
+        self.plan_details.setReadOnly(True)
+        self.plan_details.setPlaceholderText("Validated plan JSON and provenance appear here.")
+        detail_splitter = QSplitter(Qt.Orientation.Vertical)
+        shot_panel = QWidget()
+        shot_layout = QVBoxLayout(shot_panel)
+        shot_layout.addWidget(self.shot_table, 1)
+        shot_layout.addWidget(self.prompt_editor)
+        shot_layout.addLayout(soundtrack_row)
+        shot_actions = QHBoxLayout()
+        shot_actions.addWidget(self.save_prompt_button)
+        shot_actions.addWidget(self.open_output_button)
+        shot_actions.addWidget(self.open_final_button)
+        shot_layout.addLayout(shot_actions)
+        detail_splitter.addWidget(shot_panel)
+        detail_splitter.addWidget(self.plan_details)
+        detail_splitter.setStretchFactor(0, 3)
+        detail_splitter.setStretchFactor(1, 2)
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(
+            QLabel(
+                "AI Director — deterministic or local Qwen-assisted planning, exact frame "
+                "allocation, and approval-gated local ComfyUI shot generation."
+            )
+        )
+        layout.addLayout(brief_form)
+        layout.addLayout(actions)
+        layout.addWidget(self.dependency_status)
+        layout.addWidget(self.plan_summary)
+        layout.addWidget(detail_splitter, 1)
+        if action_registry is not None:
+            for action_id, widget, signal, title, result in (
+                (
+                    "director.input.brief",
+                    self.brief,
+                    self.brief.textChanged,
+                    "Edit production brief",
+                    "Updates the visible production brief input.",
+                ),
+                (
+                    "director.input.deliverable",
+                    self.deliverable,
+                    self.deliverable.currentIndexChanged,
+                    "Select deliverable",
+                    "Updates the selected deliverable input.",
+                ),
+                (
+                    "director.input.duration",
+                    self.duration,
+                    self.duration.valueChanged,
+                    "Set target duration",
+                    "Updates the target video duration input.",
+                ),
+                (
+                    "director.input.frame_rate",
+                    self.frame_rate,
+                    self.frame_rate.currentIndexChanged,
+                    "Select frame rate",
+                    "Updates the rational frame-rate input.",
+                ),
+                (
+                    "director.input.resolution",
+                    self.resolution,
+                    self.resolution.currentIndexChanged,
+                    "Select resolution",
+                    "Updates the selected export dimensions.",
+                ),
+                (
+                    "director.input.shot_prompt",
+                    self.prompt_editor,
+                    self.prompt_editor.textChanged,
+                    "Edit selected shot prompt",
+                    "Updates the visible selected-shot prompt draft.",
+                ),
+            ):
+                register_input(
+                    action_registry,
+                    widget,
+                    action_id=action_id,
+                    title=title,
+                    surface="AI Director brief form",
+                    handler=lambda widget=widget: self._record_input(widget),
+                    signal=signal,
+                    test_id="tests/test_director_ui.py::test_director_panel_creates_and_edits_a_persisted_draft",
+                    expected_result=result,
+                )
+        self.refresh_plan_picker()
+        self.refresh_dependency_status()
+
+    def _wire_button(
+        self,
+        button: QPushButton,
+        action_id: str,
+        title: str,
+        handler: Callable[[], object],
+        test_id: str,
+        expected_result: str,
+        *,
+        preconditions: tuple[str, ...] = (),
+    ) -> None:
+        if self.action_registry is None:
+            button.clicked.connect(handler)
+            return
+        register_button(
+            self.action_registry,
+            button,
+            action_id=action_id,
+            title=title,
+            surface="AI Director",
+            handler=handler,
+            tests=(test_id,),
+            preconditions=preconditions,
+            expected_result=expected_result,
+            failure_behavior="A validation or storage error is shown and the plan remains unchanged.",
+        )
+
+    @staticmethod
+    def _record_input(widget: QWidget) -> str:
+        if isinstance(widget, QPlainTextEdit):
+            return widget.toPlainText()
+        if isinstance(widget, QComboBox):
+            return widget.currentText()
+        if isinstance(widget, QSpinBox):
+            return str(widget.value())
+        return widget.objectName()
+
+    def _record_selected_plan(self) -> str:
+        self._select_plan(self.plan_picker.currentIndex())
+        return str(self.plan_picker.currentData() or "")
+
+    def _selected_output_type(self) -> WorkflowOutput:
+        return "image" if self.generation_output.currentData() == "image" else "video"
+
+    def _select_current_shot(self) -> str:
+        self._select_shot(self.shot_table.currentRow(), self.shot_table.currentColumn(), -1, -1)
+        return self._selected_shot_id or ""
+
+    def refresh_dependency_status(self) -> None:
+        settings = self.settings_provider()
+        output_type = self._selected_output_type()
+        try:
+            workflow = workflow_for_output(settings, output_type)
+        except (ComfyUIConnectionError, OSError, ValueError) as exc:
+            workflow = None
+            detail = f"Shot generation is blocked: {exc}"
+            enabled = False
+            self.dependency_status.setText(detail)
+            self._workflow_configured = enabled
+            self.approve_button.setEnabled(enabled)
+            self.approve_button.setText(f"Validate ComfyUI {output_type} workflow")
+            self.approve_button.setToolTip(detail)
+            return
+        output_name = "shot outputs"
+        if workflow is None:
+            detail = (
+                f"Shot generation is blocked: no ComfyUI {output_type} workflow is configured. "
+                "Choose the matching image or video API workflow in Configure paths."
+            )
+            enabled = False
+        elif not workflow.is_file():
+            detail = (
+                f"Shot generation is blocked: configured workflow file does not exist: {workflow}."
+            )
+            enabled = False
+        elif uses_legacy_workflow_route(settings, output_type) and not (
+            settings.comfyui_positive_prompt_node_id and settings.comfyui_positive_prompt_input
+        ):
+            detail = (
+                "Shot generation is blocked: configure an explicit positive-prompt mapping."
+            )
+            enabled = False
+        else:
+            try:
+                spec = load_workflow_spec(workflow)
+            except (ComfyUIConnectionError, OSError, ValueError) as exc:
+                detail = f"Shot generation is blocked: {exc}"
+                enabled = False
+            else:
+                output_name = "video clips" if spec.output_type == "video" else "storyboard images"
+                if spec.output_type != output_type:
+                    detail = (
+                        f"Shot generation is blocked: selected workflow produces "
+                        f"{spec.output_type}, but the selected output is {output_type}."
+                    )
+                    enabled = False
+                else:
+                    detail = (
+                        f"Workflow configured for {output_name}: {workflow}. ComfyUI availability "
+                        "and workflow nodes will be checked asynchronously before approval."
+                    )
+                    enabled = True
+        self.dependency_status.setText(detail)
+        self._workflow_configured = enabled
+        self.approve_button.setEnabled(enabled)
+        if enabled:
+            self.approve_button.setText(f"Validate ComfyUI and queue {output_name}")
+        else:
+            self.approve_button.setText("Validate ComfyUI shot workflow")
+        self.approve_button.setToolTip(
+            detail if not enabled else "Check the local ComfyUI service and API workflow."
+        )
+        if enabled and self._preflight_block is not None:
+            plan_id, blocked_output, reason = self._preflight_block
+            if (plan_id, blocked_output) == (self.current_plan_id, output_type):
+                # The periodic refresh must not hide why the last preflight failed.
+                self.dependency_status.setText(f"BLOCKED — {reason}")
+
+    def create_plan(self) -> None:
+        try:
+            plan = self._build_plan()
+            self.store.add_director_plan(plan)
+        except (ValidationError, ValueError, sqlite3.Error, OSError) as exc:
+            QMessageBox.warning(self, "Could not create production plan", str(exc))
+            return
+        self._show_created_plan(plan)
+
+    def _build_plan(self) -> ProductionPlan:
+        settings = self.settings_provider()
+        brief = self.brief.toPlainText().strip()
+        numerator, denominator = self.frame_rate.currentData()
+        width, height = self.resolution.currentData()
+        plan = build_production_plan(
+            brief=brief,
+            duration_seconds=self.duration.value(),
+            frame_rate_numerator=numerator,
+            frame_rate_denominator=denominator,
+            width=width,
+            height=height,
+            deliverable=self.deliverable.currentText(),
+        )
+        output_type = self._selected_output_type()
+        requirement_name = (
+            "ComfyUI image storyboard workflow"
+            if output_type == "image"
+            else "ComfyUI video-generation workflow"
+        )
+        requirement = plan.workflow_requirements[0].model_copy(
+            update={"name": requirement_name}
+        )
+        workflow_error: str | None = None
+        try:
+            workflow = workflow_for_output(settings, output_type)
+        except (ComfyUIConnectionError, OSError, ValueError) as exc:
+            logger.warning("Could not resolve the selected ComfyUI workflow: %s", exc)
+            workflow_error = str(exc)
+            workflow = None
+        if workflow is None:
+            requirement = requirement.model_copy(
+                update={
+                    "status": "missing_configuration",
+                    "detail": workflow_error
+                    or f"No ComfyUI {output_type} workflow is configured.",
+                }
+            )
+        elif not workflow.is_file():
+            requirement = requirement.model_copy(
+                update={
+                    "status": "missing_workflow",
+                    "detail": f"Configured workflow file does not exist: {workflow}",
+                }
+            )
+        else:
+            requirement = requirement.model_copy(
+                update={
+                    "status": "not_checked",
+                    "detail": (
+                        f"Configured {output_type} workflow {workflow}; live ComfyUI "
+                        "preflight is required before generation."
+                    ),
+                }
+            )
+        return plan.model_copy(
+            update={
+                "workflow_requirements": [
+                    requirement,
+                    *plan.workflow_requirements[1:],
+                ]
+            }
+        )
+
+    def _show_created_plan(self, plan: ProductionPlan) -> None:
+        self.brief.setPlainText(plan.project_brief)
+        self.refresh_plan_picker(select_plan_id=plan.plan_id)
+        self.refresh_dependency_status()
+
+    def create_qwen_plan(self) -> None:
+        if self._qwen_worker is not None:
+            return
+        try:
+            plan = self._build_plan()
+            settings = self.settings_provider()
+            if not settings.qwen_model.strip():
+                raise ValueError("Configure a Qwen model name in Local integration settings.")
+        except (ValidationError, ValueError, OSError) as exc:
+            QMessageBox.warning(self, "Could not start Qwen shot planning", str(exc))
+            return
+        self.qwen_button.setEnabled(False)
+        self.qwen_button.setText("Planning with Qwen…")
+        worker = _QwenPlanWorker(
+            plan,
+            settings.qwen_base_url,
+            settings.qwen_model,
+            settings.qwen_timeout_seconds,
+            settings.qwen_api_key,
+        )
+        self._qwen_worker = worker
+        worker.signals.completed.connect(self._complete_qwen_plan)
+        self._thread_pool.start(worker)
+
+    def _complete_qwen_plan(self, result: object, error: str) -> None:
+        self._qwen_worker = None
+        self.qwen_button.setEnabled(True)
+        self.qwen_button.setText("Create shot plan with Qwen")
+        if error:
+            self.dependency_status.setText(f"Qwen planning failed: {error}")
+            QMessageBox.warning(self, "Qwen shot planning failed", error)
+            return
+        if not isinstance(result, ProductionPlan):
+            QMessageBox.warning(
+                self,
+                "Qwen shot planning failed",
+                "The local Qwen worker returned no validated production plan.",
+            )
+            return
+        try:
+            self.store.add_director_plan(result)
+        except (ValidationError, sqlite3.Error, OSError) as exc:
+            QMessageBox.warning(self, "Could not save Qwen production plan", str(exc))
+            return
+        self._show_created_plan(result)
+
+    def refresh_plan_picker(self, *, select_plan_id: str | None = None) -> None:
+        try:
+            plans = self.store.list_director_plans()
+        except (sqlite3.Error, ValidationError) as exc:
+            self.dependency_status.setText(f"Could not load saved AI Director plans: {exc}")
+            return
+        self.plan_picker.blockSignals(True)
+        self.plan_picker.clear()
+        for plan in plans:
+            label = f"{plan.project_brief.splitlines()[0][:55]} — {plan.status.value}"
+            self.plan_picker.addItem(label, plan.plan_id)
+        if select_plan_id is not None:
+            selected = self.plan_picker.findData(select_plan_id)
+            if selected >= 0:
+                self.plan_picker.setCurrentIndex(selected)
+        elif plans:
+            self.plan_picker.setCurrentIndex(0)
+        self.plan_picker.blockSignals(False)
+        selected_id = self.plan_picker.currentData()
+        self._display_plan(str(selected_id) if selected_id else None)
+
+    def _select_plan(self, _index: int) -> None:
+        plan_id = self.plan_picker.currentData()
+        self._display_plan(str(plan_id) if plan_id else None)
+
+    def _display_plan(self, plan_id: str | None) -> None:
+        selected_shot_id = self._selected_shot_id
+        self.current_plan_id = plan_id
+        self._selected_shot_id: str | None = None
+        if plan_id is None:
+            self.shot_table.setRowCount(0)
+            self.prompt_editor.clear()
+            self._loaded_prompt = None
+            self.save_prompt_button.setEnabled(False)
+            self.soundtrack_path.clear()
+            self.select_soundtrack_button.setEnabled(False)
+            self.clear_soundtrack_button.setEnabled(False)
+            self.plan_details.clear()
+            self.plan_summary.setText("Create a plan to see its editable shot breakdown.")
+            return
+        try:
+            plan = self.store.get_director_plan(plan_id)
+        except (sqlite3.Error, ValidationError) as exc:
+            self.plan_summary.setText(f"Could not load the selected plan: {exc}")
+            return
+        if plan is None:
+            self.plan_summary.setText("The selected saved plan no longer exists.")
+            return
+        plan = self._sync_task_states(plan)
+        self.shot_table.blockSignals(True)
+        self.shot_table.setRowCount(len(plan.shots))
+        for row, shot in enumerate(plan.shots):
+            start = _format_time(
+                shot.start_frame, plan.frame_rate_numerator, plan.frame_rate_denominator
+            )
+            end = _format_time(
+                shot.end_frame, plan.frame_rate_numerator, plan.frame_rate_denominator
+            )
+            values = (
+                shot.title,
+                f"{shot.start_frame}–{shot.end_frame - 1}",
+                f"{shot.duration_frames} frames ({start}–{end})",
+                shot.prompt.splitlines()[0],
+                shot.status.value,
+            )
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                item.setToolTip(shot.prompt if column == 3 else value)
+                self.shot_table.setItem(row, column, item)
+        self.shot_table.blockSignals(False)
+        if plan.shots:
+            selected_row = next(
+                (row for row, shot in enumerate(plan.shots) if shot.shot_id == selected_shot_id),
+                0,
+            )
+            self.shot_table.setCurrentCell(selected_row, 0)
+            self._select_shot(selected_row, 0, -1, -1)
+        else:
+            self.prompt_editor.clear()
+            self.save_prompt_button.setEnabled(False)
+            self.open_output_button.setEnabled(False)
+        if plan.final_video_path is not None:
+            final_video = Path(plan.final_video_path)
+            self.open_final_button.setEnabled(final_video.is_file())
+        else:
+            self.open_final_button.setEnabled(False)
+        self.plan_summary.setText(
+            f"{plan.status.value.upper()} — {plan.target_duration_seconds:g}s, "
+            f"{plan.target_total_frames} frames at {plan.target_frame_rate} fps, "
+            f"{plan.resolution} ({plan.aspect_ratio}), {len(plan.scenes)} scenes / "
+            f"{len(plan.shots)} shots. "
+            + (
+                f"Final video: {plan.final_video_path}"
+                if plan.final_video_path
+                else "Shot outputs are not yet assembled into a finished video."
+            )
+        )
+        details = plan.model_dump_json(indent=2)
+        if self.plan_details.toPlainText() != details:  # Rewriting would reset the scroll.
+            self.plan_details.setPlainText(details)
+        self.soundtrack_path.setText(plan.soundtrack_path or "")
+        soundtrack_editable = (
+            plan.assembly_task_id is None and plan.final_video_path is None
+        )
+        self.select_soundtrack_button.setEnabled(soundtrack_editable)
+        self.clear_soundtrack_button.setEnabled(
+            soundtrack_editable and plan.soundtrack_path is not None
+        )
+        self.save_prompt_button.setEnabled(_is_editable(plan) and bool(plan.shots))
+        self.open_output_button.setEnabled(
+            bool(plan.shots and plan.shots[self.shot_table.currentRow()].generated_assets)
+            if 0 <= self.shot_table.currentRow() < len(plan.shots)
+            else False
+        )
+        settings = self.settings_provider()
+        output_type = self._selected_output_type()
+        try:
+            workflow = workflow_for_output(settings, output_type)
+        except (ComfyUIConnectionError, OSError, ValueError):
+            workflow = None
+        self.approve_button.setEnabled(
+            _is_editable(plan)
+            and self._workflow_configured
+            and workflow is not None
+            and workflow.is_file()
+        )
+        self.assemble_button.setEnabled(
+            plan.status is DirectorPlanStatus.SHOTS_GENERATED
+            and plan.assembly_task_id is None
+            and all(job.task == "video_clip" for job in plan.generation_jobs)
+        )
+        selected_index = self.plan_picker.currentIndex()
+        if selected_index >= 0:
+            self.plan_picker.setItemText(
+                selected_index,
+                f"{plan.project_brief.splitlines()[0][:55]} — {plan.status.value}",
+            )
+
+    def _select_shot(
+        self,
+        row: int,
+        _column: int,
+        _previous_row: int,
+        _previous_column: int,
+    ) -> None:
+        if self.current_plan_id is None or row < 0:
+            return
+        plan = self.store.get_director_plan(self.current_plan_id)
+        if plan is None or row >= len(plan.shots):
+            return
+        shot = plan.shots[row]
+        self._selected_shot_id = shot.shot_id
+        loaded = (plan.plan_id, shot.shot_id, shot.prompt)
+        # Reload only for another shot or a changed saved prompt, so refreshes keep edits.
+        if self._loaded_prompt != loaded:
+            self.prompt_editor.setPlainText(shot.prompt)
+            self._loaded_prompt = loaded
+        self.open_output_button.setEnabled(
+            bool(shot.generated_assets)
+            and all(Path(asset).is_file() for asset in shot.generated_assets)
+        )
+
+    def _save_selected_prompt(self) -> None:
+        if self.current_plan_id is None or self._selected_shot_id is None:
+            return
+        prompt = self.prompt_editor.toPlainText().strip()
+        if not prompt:
+            QMessageBox.warning(
+                self,
+                "Prompt required",
+                "A shot prompt cannot be empty.",
+            )
+            return
+        try:
+            plan = self.store.get_director_plan(self.current_plan_id)
+            if plan is None:
+                raise KeyError(f"Unknown director plan: {self.current_plan_id}")
+            if not _is_editable(plan):
+                raise ValueError("Prompts can only be edited before shot jobs are queued.")
+            if len(prompt) > 20_000:
+                raise ValueError("Shot prompts must be 20,000 characters or fewer.")
+            updated_shots = [
+                shot.model_copy(
+                    update={"prompt": prompt, "prompt_version": shot.prompt_version + 1}
+                )
+                if shot.shot_id == self._selected_shot_id
+                else shot
+                for shot in plan.shots
+            ]
+            updated_jobs = [
+                job.model_copy(update={"prompt": prompt, "status": "pending_approval"})
+                if job.shot_id == self._selected_shot_id
+                else job
+                for job in plan.generation_jobs
+            ]
+            self.store.update_director_plan(
+                plan.model_copy(update={"shots": updated_shots, "generation_jobs": updated_jobs})
+            )
+        except (sqlite3.Error, KeyError, ValueError, ValidationError) as exc:
+            QMessageBox.warning(self, "Could not save shot prompt", str(exc))
+            return
+        selected_shot_id = self._selected_shot_id
+        self._display_plan(self.current_plan_id)
+        self._selected_shot_id = selected_shot_id
+
+    def _select_soundtrack(self) -> None:
+        if self.current_plan_id is None:
+            QMessageBox.information(self, "Select a plan", "Create or select a Director plan first.")
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select soundtrack",
+            filter="Audio files (*.aac *.aiff *.flac *.m4a *.mp3 *.ogg *.opus *.wav *.wma);;All files (*)",
+        )
+        if not path:
+            return
+        try:
+            plan = self.store.get_director_plan(self.current_plan_id)
+            if plan is None:
+                raise KeyError(f"Unknown director plan: {self.current_plan_id}")
+            if plan.assembly_task_id is not None or plan.final_video_path is not None:
+                raise ValueError("The soundtrack cannot be changed after assembly has been queued.")
+            source = Path(path).expanduser().resolve()
+            metadata = probe_media_file(
+                source,
+                ffprobe_executable=self.settings_provider().ffprobe_executable,
+            )
+            if metadata.get("has_audio") is not True:
+                raise ValueError(f"Selected media contains no audio stream: {source}")
+            updated = plan.model_copy(
+                update={
+                    "soundtrack_path": str(source),
+                    "export_spec": plan.export_spec.model_copy(update={"audio_requested": True}),
+                }
+            )
+            self.store.update_director_plan(updated)
+        except (OSError, sqlite3.Error, KeyError, ValueError, RuntimeError) as exc:
+            QMessageBox.warning(self, "Could not select soundtrack", str(exc))
+            return
+        self._display_plan(self.current_plan_id)
+
+    def _clear_soundtrack(self) -> None:
+        if self.current_plan_id is None:
+            return
+        try:
+            plan = self.store.get_director_plan(self.current_plan_id)
+            if plan is None:
+                raise KeyError(f"Unknown director plan: {self.current_plan_id}")
+            if plan.assembly_task_id is not None or plan.final_video_path is not None:
+                raise ValueError("The soundtrack cannot be changed after assembly has been queued.")
+            self.store.update_director_plan(
+                plan.model_copy(
+                    update={
+                        "soundtrack_path": None,
+                        "export_spec": plan.export_spec.model_copy(
+                            update={"audio_requested": False}
+                        ),
+                    }
+                )
+            )
+        except (sqlite3.Error, KeyError, ValueError) as exc:
+            QMessageBox.warning(self, "Could not clear soundtrack", str(exc))
+            return
+        self._display_plan(self.current_plan_id)
+
+    def refresh_current_plan(self) -> None:
+        self.refresh_dependency_status()
+        if self.current_plan_id is None:
+            return
+        plan = self.store.get_director_plan(self.current_plan_id)
+        if plan is not None and any(shot.task_id for shot in plan.shots):
+            self._display_plan(self.current_plan_id)
+
+    def _request_approval(self) -> None:
+        if self.current_plan_id is None:
+            QMessageBox.information(self, "Select a plan", "Create or select a plan first.")
+            return
+        settings = self.settings_provider()
+        try:
+            output_type = self._selected_output_type()
+            workflow = workflow_for_output(settings, output_type)
+            if workflow is None or not workflow.is_file():
+                raise ValueError("A valid local ComfyUI shot workflow file is required.")
+            spec = load_workflow_spec(workflow)
+            if spec.output_type != output_type:
+                raise ValueError(
+                    f"Selected workflow produces {spec.output_type}, not {output_type} output."
+                )
+        except (ComfyUIConnectionError, OSError, ValueError) as exc:
+            QMessageBox.warning(self, "ComfyUI shot workflow is blocked", str(exc))
+            return
+        self._preflight_block = None
+        self.approve_button.setEnabled(False)
+        output_name = "video clips" if spec.output_type == "video" else "storyboard images"
+        self.approve_button.setText(f"Checking ComfyUI {output_name} workflow…")
+        self.preflight_requested.emit(self.current_plan_id, output_type)
+
+    def complete_preflight(
+        self,
+        plan_id: str,
+        *,
+        ready: bool,
+        detail: str,
+        output_type: WorkflowOutput | None = None,
+    ) -> None:
+        self.refresh_dependency_status()
+        if self.current_plan_id != plan_id:
+            return
+        plan = self.store.get_director_plan(plan_id)
+        if plan is None:
+            QMessageBox.warning(self, "Plan unavailable", "The selected plan no longer exists.")
+            return
+        settings = self.settings_provider()
+        if output_type is None:
+            output_type = self._selected_output_type()
+        try:
+            workflow = workflow_for_output(settings, output_type)
+            if workflow is None or not workflow.is_file():
+                raise ValueError("A valid local ComfyUI shot workflow file is required.")
+            spec = load_workflow_spec(workflow)
+            if spec.output_type != output_type:
+                raise ValueError(
+                    f"Selected workflow produces {spec.output_type}, not {output_type} output."
+                )
+        except (ComfyUIConnectionError, OSError, ValueError) as exc:
+            self.refresh_dependency_status()
+            QMessageBox.warning(self, "ComfyUI shot workflow is blocked", str(exc))
+            return
+        requirement_name = (
+            "ComfyUI video-generation workflow"
+            if output_type == "video"
+            else "ComfyUI image storyboard workflow"
+        )
+        if not ready:
+            self._preflight_block = (plan_id, output_type, detail)
+            self.dependency_status.setText(f"BLOCKED — {detail}")
+            requirements = [
+                requirement.model_copy(update={"status": "blocked", "detail": detail})
+                if requirement.name.startswith("ComfyUI ")
+                else requirement
+                for requirement in plan.workflow_requirements
+            ]
+            blocked_plan = plan.model_copy(
+                update={
+                    "status": DirectorPlanStatus.BLOCKED,
+                    "workflow_requirements": requirements,
+                    "generation_jobs": [
+                        job.model_copy(update={"status": "blocked"})
+                        for job in plan.generation_jobs
+                    ],
+                }
+            )
+            try:
+                self.store.update_director_plan(blocked_plan)
+            except (sqlite3.Error, KeyError) as exc:
+                self.dependency_status.setText(
+                    f"BLOCKED — {detail}\nCould not persist this state: {exc}"
+                )
+            self.refresh_plan_picker(select_plan_id=plan_id)
+            return
+        answer = QMessageBox.question(
+            self,
+            "Approve local ComfyUI shot generation",
+            f"Queue {len(plan.shots)} local ComfyUI {output_type}-generation jobs using:\n"
+            f"{workflow}\n\n"
+            f"ComfyUI preflight: {detail}\n\n"
+            + (
+                "This queues one video clip per planned shot and verifies its frame count "
+                "and frame rate. Continue?"
+                if output_type == "video"
+                else "This creates storyboard stills, not video clips. Continue?"
+            ),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+
+        tasks: list[ProductionTask] = []
+        shot_task_ids: dict[str, str] = {}
+        task_kind = (
+            TaskKind.COMFYUI_VIDEO_GENERATION
+            if output_type == "video"
+            else TaskKind.COMFYUI_GENERATION
+        )
+        for shot in plan.shots:
+            task = ProductionTask(
+                title=f"[Director] {shot.title}"[:200],
+                description=(
+                    f"AI Director {output_type} output for {shot.shot_id}; timeline frames "
+                    f"{shot.start_frame}–{shot.end_frame - 1} of {plan.target_total_frames}.\n\n"
+                    f"{shot.prompt}"
+                ),
+                kind=task_kind,
+                positive_prompt=shot.prompt,
+                negative_prompt=(
+                    shot.negative_prompt or None
+                    if spec.negative_prompt is not None
+                    else None
+                ),
+                expected_frame_count=shot.duration_frames if output_type == "video" else None,
+                expected_frame_rate_numerator=(
+                    plan.frame_rate_numerator if output_type == "video" else None
+                ),
+                expected_frame_rate_denominator=(
+                    plan.frame_rate_denominator if output_type == "video" else None
+                ),
+            )
+            tasks.append(task)
+            shot_task_ids[shot.shot_id] = task.task_id
+
+        queued_shots = [
+            shot.model_copy(
+                update={
+                    "status": ShotStatus.QUEUED,
+                    "task_id": shot_task_ids[shot.shot_id],
+                }
+            )
+            for shot in plan.shots
+        ]
+        queued_jobs = [
+            job.model_copy(
+                update={
+                    "status": "queued",
+                    "task_id": shot_task_ids[job.shot_id],
+                    "task": "video_clip" if output_type == "video" else "storyboard_image",
+                }
+            )
+            for job in plan.generation_jobs
+        ]
+        requirements = [
+            requirement.model_copy(
+                update={"name": requirement_name, "status": "ready", "detail": detail}
+            )
+            if requirement.name.startswith("ComfyUI ")
+            else requirement
+            for requirement in plan.workflow_requirements
+        ]
+        if output_type == "video":
+            requirements = [
+                requirement.model_copy(update={"status": "ready", "detail": detail})
+                if requirement.name == "Video-generation backend"
+                else requirement
+                for requirement in requirements
+            ]
+        approved_plan = plan.model_copy(
+            update={
+                "status": DirectorPlanStatus.QUEUED,
+                "shots": queued_shots,
+                "generation_jobs": queued_jobs,
+                "workflow_requirements": requirements,
+            }
+        )
+        try:
+            self.store.queue_director_jobs(approved_plan, tasks)
+        except (sqlite3.Error, ValueError, KeyError) as exc:
+            QMessageBox.critical(self, "Could not queue ComfyUI shot jobs", str(exc))
+            self.refresh_plan_picker(select_plan_id=plan_id)
+            return
+        self.wake_engine()
+        self.refresh_plan_picker(select_plan_id=plan_id)
+
+    def _sync_task_states(self, plan: ProductionPlan) -> ProductionPlan:
+        if not any(shot.task_id for shot in plan.shots):
+            return plan
+        state_map = {
+            TaskStatus.PENDING: ShotStatus.QUEUED,
+            TaskStatus.PLANNING: ShotStatus.QUEUED,
+            TaskStatus.AWAITING_APPROVAL: ShotStatus.QUEUED,
+            TaskStatus.NEEDS_APPROVAL: ShotStatus.QUEUED,
+            TaskStatus.READY: ShotStatus.QUEUED,
+            TaskStatus.RUNNING: ShotStatus.RUNNING,
+            TaskStatus.VERIFYING: ShotStatus.RUNNING,
+            TaskStatus.WAITING_FOR_SERVICE: ShotStatus.BLOCKED,
+            TaskStatus.RETRYING: ShotStatus.QUEUED,
+            TaskStatus.WAITING_FOR_DEPENDENCIES: ShotStatus.QUEUED,
+            TaskStatus.FAILED: ShotStatus.FAILED,
+            TaskStatus.COMPLETED: ShotStatus.COMPLETED,
+            TaskStatus.CANCELLED: ShotStatus.CANCELLED,
+        }
+        tasks = {
+            shot.task_id: self.store.get_task(shot.task_id) for shot in plan.shots if shot.task_id
+        }
+        updated_shots = []
+        job_statuses: dict[str, tuple[str, str | None]] = {}
+        for shot in plan.shots:
+            task = tasks.get(shot.task_id)
+            if task is None:
+                updated_shots.append(shot)
+                continue
+            shot_status = state_map[task.status]
+            job_statuses[shot.shot_id] = (shot_status.value, task.task_id)
+            updated_shots.append(
+                shot.model_copy(
+                    update={
+                        "status": shot_status,
+                        "generated_assets": [str(path) for path in task.output_artifacts],
+                    }
+                )
+            )
+        updated_jobs = [
+            job.model_copy(
+                update={
+                    "status": job_statuses[job.shot_id][0],
+                    "task_id": job_statuses[job.shot_id][1],
+                }
+            )
+            if job.shot_id in job_statuses
+            else job
+            for job in plan.generation_jobs
+        ]
+        statuses = {shot.status for shot in updated_shots}
+        if statuses == {ShotStatus.COMPLETED}:
+            plan_status = (
+                DirectorPlanStatus.SHOTS_GENERATED
+                if all(job.task == "video_clip" for job in updated_jobs)
+                else DirectorPlanStatus.STORYBOARDS_COMPLETED
+            )
+        elif ShotStatus.FAILED in statuses and not (
+            {ShotStatus.QUEUED, ShotStatus.RUNNING} & statuses
+        ):
+            plan_status = DirectorPlanStatus.FAILED
+        elif ShotStatus.CANCELLED in statuses and not (
+            {ShotStatus.QUEUED, ShotStatus.RUNNING} & statuses
+        ):
+            plan_status = DirectorPlanStatus.CANCELLED
+        elif ShotStatus.BLOCKED in statuses:
+            plan_status = DirectorPlanStatus.BLOCKED
+        elif ShotStatus.RUNNING in statuses:
+            plan_status = DirectorPlanStatus.GENERATING
+        else:
+            plan_status = DirectorPlanStatus.QUEUED
+        final_video_path = plan.final_video_path
+        if plan.assembly_task_id is not None:
+            assembly_task = self.store.get_task(plan.assembly_task_id)
+            if assembly_task is not None:
+                if assembly_task.status is TaskStatus.COMPLETED:
+                    plan_status = DirectorPlanStatus.COMPLETED
+                    if assembly_task.output_artifacts:
+                        final_video_path = str(assembly_task.output_artifacts[0])
+                elif assembly_task.status is TaskStatus.FAILED:
+                    plan_status = DirectorPlanStatus.FAILED
+                elif assembly_task.status is TaskStatus.CANCELLED:
+                    plan_status = DirectorPlanStatus.CANCELLED
+                else:
+                    plan_status = DirectorPlanStatus.GENERATING
+        updated_plan = plan.model_copy(
+            update={
+                "shots": updated_shots,
+                "generation_jobs": updated_jobs,
+                "status": plan_status,
+                "final_video_path": final_video_path,
+            }
+        )
+        if updated_plan != plan:
+            try:
+                self.store.update_director_plan(updated_plan)
+            except (sqlite3.Error, KeyError) as exc:
+                self.plan_summary.setText(f"Could not persist shot-generation status: {exc}")
+        return updated_plan
+
+    def _open_shot_output(self, row: int, _column: int) -> None:
+        if self.current_plan_id is None:
+            return
+        plan = self.store.get_director_plan(self.current_plan_id)
+        if plan is None or row >= len(plan.shots):
+            return
+        shot = plan.shots[row]
+        if not shot.generated_assets:
+            QMessageBox.information(
+                self,
+                "No shot output yet",
+                "This shot has no verified generated output to open.",
+            )
+            return
+        output = Path(shot.generated_assets[0])
+        if not output.is_file():
+            QMessageBox.warning(self, "Shot output is missing", f"The recorded output no longer exists: {output}")
+            return
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(output))):
+            QMessageBox.warning(self, "Could not open shot output", str(output))
+
+    def _open_selected_shot_output(self) -> None:
+        self._open_shot_output(self.shot_table.currentRow(), self.shot_table.currentColumn())
+
+    def _queue_assembly(self) -> None:
+        if self.current_plan_id is None:
+            QMessageBox.information(self, "Select a plan", "Select a Director plan first.")
+            return
+        plan = self.store.get_director_plan(self.current_plan_id)
+        if plan is None:
+            QMessageBox.warning(self, "Plan unavailable", "The selected plan no longer exists.")
+            return
+        plan = self._sync_task_states(plan)
+        if plan.status is not DirectorPlanStatus.SHOTS_GENERATED:
+            QMessageBox.warning(
+                self,
+                "Video clips are not ready",
+                "Every planned shot must have a successfully generated and validated video clip.",
+            )
+            return
+        ffmpeg = validate_media_tool("ffmpeg", self.settings_provider().ffmpeg_executable)
+        ffprobe = validate_media_tool("ffprobe", self.settings_provider().ffprobe_executable)
+        unavailable = [
+            str(item["error"])
+            for item in (ffmpeg, ffprobe)
+            if item["connected"] is not True
+        ]
+        if unavailable:
+            QMessageBox.warning(
+                self,
+                "Video assembly is blocked",
+                "\n".join(unavailable),
+            )
+            return
+        soundtrack: Path | None = None
+        if plan.soundtrack_path is not None:
+            soundtrack = Path(plan.soundtrack_path).expanduser()
+            if not soundtrack.is_file():
+                QMessageBox.warning(
+                    self,
+                    "Soundtrack unavailable",
+                    f"The selected soundtrack file no longer exists: {soundtrack}",
+                )
+                return
+            try:
+                metadata = probe_media_file(
+                    soundtrack,
+                    ffprobe_executable=self.settings_provider().ffprobe_executable,
+                )
+            except (OSError, RuntimeError, ValueError) as exc:
+                QMessageBox.warning(self, "Soundtrack validation failed", str(exc))
+                return
+            if metadata.get("has_audio") is not True:
+                QMessageBox.warning(
+                    self,
+                    "Soundtrack has no audio",
+                    f"The selected media contains no audio stream: {soundtrack}",
+                )
+                return
+        confirmation = QMessageBox(self)
+        confirmation.setIcon(QMessageBox.Icon.Question)
+        confirmation.setWindowTitle("Review shots before assembly")
+        confirmation.setText(
+            f"Visually inspect all {len(plan.shots)} generated shot outputs before assembly. "
+            "Open each shot from the shot table and confirm the images/clips are acceptable."
+        )
+        confirmation.setInformativeText(
+            f"Then assemble a {'soundtracked' if soundtrack is not None else 'silent'} "
+            f"{plan.target_duration_seconds:g}-second H.264 MP4 at {plan.resolution} and "
+            f"{plan.target_frame_rate} fps. "
+            + (
+                "The soundtrack will be looped or trimmed to fit and faded out over "
+                "the final two seconds. "
+                if soundtrack is not None
+                else ""
+            )
+            + "The output will be frame-count and media-probed before it is marked complete."
+        )
+        review_confirmation = QCheckBox(
+            "I have visually reviewed every generated shot and approve assembly."
+        )
+        confirmation.setCheckBox(review_confirmation)
+        confirmation.setStandardButtons(
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        )
+        confirmation.setDefaultButton(QMessageBox.StandardButton.No)
+        if confirmation.exec() != QMessageBox.StandardButton.Yes:
+            return
+        if not review_confirmation.isChecked():
+            QMessageBox.warning(
+                self,
+                "Visual review required",
+                "Check the visual-review confirmation before assembling the final video.",
+            )
+            return
+        dependencies = [
+            shot.task_id for shot in plan.shots if shot.task_id is not None
+        ]
+        task = ProductionTask(
+            title=f"[Director] Assemble final video {plan.plan_id[:8]}",
+            description=(
+                f"Assemble the completed video clips for Director plan {plan.plan_id} "
+                f"into a {plan.target_total_frames}-frame H.264 MP4. "
+                "The user confirmed visual review of every generated shot before assembly."
+                + (
+                    f" Add soundtrack: {soundtrack}."
+                    if soundtrack is not None
+                    else " Export without audio."
+                )
+            ),
+            kind=TaskKind.VIDEO_ASSEMBLY,
+            dependencies=dependencies,
+            director_plan_id=plan.plan_id,
+        )
+        try:
+            self.store.queue_director_assembly(plan, task)
+        except (sqlite3.Error, KeyError, ValueError) as exc:
+            QMessageBox.critical(self, "Could not queue final-video assembly", str(exc))
+            self.refresh_plan_picker(select_plan_id=plan.plan_id)
+            return
+        self.wake_engine()
+        self.refresh_plan_picker(select_plan_id=plan.plan_id)
+
+    def _open_final_video(self) -> None:
+        if self.current_plan_id is None:
+            return
+        plan = self.store.get_director_plan(self.current_plan_id)
+        if plan is None or plan.final_video_path is None:
+            QMessageBox.information(
+                self,
+                "Final video unavailable",
+                "This Director plan has no validated final video yet.",
+            )
+            return
+        output = Path(plan.final_video_path)
+        if not output.is_file():
+            QMessageBox.warning(
+                self,
+                "Final video is missing",
+                f"The recorded final video no longer exists: {output}",
+            )
+            return
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(output))):
+            QMessageBox.warning(self, "Could not open final video", str(output))
+
+
+def _is_editable(plan: ProductionPlan) -> bool:
+    """A plan can be edited and approved only before it has any shot tasks."""
+    return plan.status in {DirectorPlanStatus.DRAFT, DirectorPlanStatus.BLOCKED} and not any(
+        shot.task_id for shot in plan.shots
+    )
+
+
+def _format_time(frame: int, numerator: int, denominator: int) -> str:
+    seconds = Fraction(frame * denominator, numerator)
+    return f"{float(seconds):.3f}s"

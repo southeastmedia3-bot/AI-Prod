@@ -1,0 +1,836 @@
+from __future__ import annotations
+
+import json
+import math
+import os
+import shutil
+import subprocess
+import threading
+import time
+import uuid
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any, TypeGuard, cast
+
+
+def _as_path(value: str | Path | None) -> Path | None:
+    if value is None:
+        return None
+    candidate = Path(value).expanduser()
+    return candidate if str(candidate).strip() else None
+
+
+def find_media_executable(name: str, configured: str | Path | None = None) -> Path | None:
+    """Resolve a media tool executable by name or explicit path.
+
+    An explicitly configured path is authoritative: if it does not exist the
+    lookup fails instead of silently falling back to another binary on PATH.
+    When no path is configured, search PATH and common install locations.
+    """
+    candidate = _as_path(configured)
+    if candidate is not None:
+        return candidate.resolve() if candidate.is_file() else None
+
+    system_path = shutil.which(name)
+    if system_path:
+        return Path(system_path).resolve()
+
+    common_dirs = [
+        Path(r"C:\ffmpeg\bin"),
+        Path(r"C:\Program Files\ffmpeg\bin"),
+        Path(r"C:\Program Files\FFmpeg\bin"),
+        Path(r"C:\Program Files (x86)\ffmpeg\bin"),
+        Path(r"C:\Program Files (x86)\FFmpeg\bin"),
+    ]
+    for directory in common_dirs:
+        executable = directory / name
+        if executable.exists():
+            return executable.resolve()
+        for suffix in (".exe", ".bat", ".cmd"):
+            candidate_path = directory / f"{name}{suffix}"
+            if candidate_path.exists():
+                return candidate_path.resolve()
+    return None
+
+
+def validate_media_tool(
+    tool_name: str,
+    configured_path: str | Path | None = None,
+) -> dict[str, Any]:
+    display_name = tool_name.upper()
+    resolved = find_media_executable(tool_name, configured_path)
+    status = {
+        "name": tool_name,
+        "display_name": display_name,
+        "configured": bool(configured_path),
+        "path": str(resolved) if resolved else None,
+        "connected": False,
+        "version": None,
+        "status": "not_found",
+        "error": None,
+    }
+    if resolved is None:
+        status["error"] = (
+            f"Configured {display_name} executable does not exist: {configured_path}"
+            if configured_path
+            else f"{display_name} was not found. Set the configured path in Settings or install the FFmpeg suite."
+        )
+        return status
+    if not resolved.exists():
+        status["error"] = f"Configured {display_name} path does not exist: {resolved}"
+        return status
+    if not os.access(resolved, os.X_OK) and resolved.suffix.lower() not in {".bat", ".cmd", ".ps1"}:
+        status["error"] = f"Configured {display_name} path is not executable: {resolved}"
+        return status
+
+    try:
+        result = subprocess.run(
+            [str(resolved), "-version"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        status["error"] = f"{display_name} exists but could not be queried: {exc}"
+        return status
+
+    combined = (result.stdout or "") + "\n" + (result.stderr or "")
+    first_line = next((line.strip() for line in combined.splitlines() if line.strip()), "").strip()
+    if result.returncode != 0:
+        status["error"] = f"{display_name} version probe failed: {first_line or 'exit code ' + str(result.returncode)}"
+        return status
+    status["connected"] = True
+    status["status"] = "connected"
+    status["version"] = first_line or f"{display_name} is available"
+    return status
+
+
+def detect_media_tools(
+    ffmpeg_executable: str | Path | None = None,
+    ffprobe_executable: str | Path | None = None,
+) -> tuple[Path | None, Path | None]:
+    ffmpeg = find_media_executable("ffmpeg", ffmpeg_executable)
+    ffprobe = find_media_executable("ffprobe", ffprobe_executable)
+    return ffmpeg, ffprobe
+
+
+def _coerce_float(value: Any, default: float | None = None) -> float | None:
+    if value is None:
+        return default
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    if number == float("inf") or number == float("-inf"):
+        return default
+    return number
+
+
+def _is_audio_stream_list(value: object) -> TypeGuard[list[dict[str, Any]]]:
+    return isinstance(value, list) and all(
+        isinstance(stream, dict) for stream in cast(list[object], value)
+    )
+
+
+def _coerce_int(value: Any, default: int | None = None) -> int | None:
+    if value is None:
+        return default
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return default
+    return number
+
+
+def _frame_rate_from_stream(stream: dict[str, Any]) -> float | None:
+    for key in ("r_frame_rate", "avg_frame_rate"):
+        value = stream.get(key)
+        if not value:
+            continue
+        if isinstance(value, str):
+            if "/" in value:
+                numerator, denominator = value.split("/", 1)
+                try:
+                    return float(numerator) / float(denominator)
+                except ValueError:
+                    continue
+            try:
+                return float(value)
+            except ValueError:
+                continue
+    return None
+
+
+def probe_media_file(
+    media_path: str | Path,
+    *,
+    ffprobe_executable: str | Path | None = None,
+) -> dict[str, Any]:
+    media = Path(media_path).expanduser()
+    if not media.is_file():
+        raise FileNotFoundError(f"Media file not found: {media}")
+
+    executable = find_media_executable("ffprobe", ffprobe_executable)
+    if executable is None:
+        raise FileNotFoundError(
+            "FFprobe was not found. Configure ffprobe_executable or install FFmpeg/FFprobe."
+        )
+
+    command = [
+        str(executable),
+        "-v",
+        "error",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+        str(media),
+    ]
+    result = subprocess.run(command, capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        message = (result.stderr or result.stdout).strip() or "ffprobe failed"
+        raise RuntimeError(f"FFprobe could not inspect {media}: {message}")
+
+    try:
+        payload = json.loads(result.stdout or "{}")
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"FFprobe output was not valid JSON for {media}: {exc}") from exc
+
+    streams = payload.get("streams", [])
+    video_streams = [stream for stream in streams if stream.get("codec_type") == "video"]
+    audio_streams = [stream for stream in streams if stream.get("codec_type") == "audio"]
+    video_stream = video_streams[0] if video_streams else {}
+    audio_stream = audio_streams[0] if audio_streams else {}
+    format_data = payload.get("format", {})
+
+    duration = _coerce_float(format_data.get("duration"))
+    if duration is None:
+        duration = _coerce_float(video_stream.get("duration"))
+    if duration is None and audio_stream:
+        duration = _coerce_float(audio_stream.get("duration"))
+
+    frame_rate = _frame_rate_from_stream(video_stream)
+    if frame_rate is None:
+        frame_rate = _coerce_float(video_stream.get("avg_frame_rate"))
+    if frame_rate is not None and frame_rate > 0:
+        frame_rate = float(frame_rate)
+
+    width = _coerce_int(video_stream.get("width"))
+    height = _coerce_int(video_stream.get("height"))
+    frame_count = _coerce_int(video_stream.get("nb_frames"))
+    if frame_count is None and duration is not None and frame_rate is not None and frame_rate > 0:
+        frame_count = round(duration * frame_rate)
+
+    return {
+        "path": str(media.resolve()),
+        "file_size": _coerce_int(format_data.get("size")),
+        "duration_seconds": duration,
+        "width": width,
+        "height": height,
+        "frame_rate": frame_rate,
+        "frame_count": frame_count,
+        "has_video": bool(video_streams),
+        "has_audio": bool(audio_streams),
+        "video_streams": video_streams,
+        "audio_streams": audio_streams,
+        "video_codec": video_stream.get("codec_name"),
+        "audio_codec": audio_stream.get("codec_name"),
+        "pixel_format": video_stream.get("pix_fmt"),
+        "format": format_data,
+        "streams": streams,
+    }
+
+
+def read_media_metadata(
+    media_path: str | Path,
+    *,
+    ffprobe_executable: str | Path | None = None,
+) -> dict[str, Any]:
+    return probe_media_file(media_path, ffprobe_executable=ffprobe_executable)
+
+
+def frame_index_to_timestamp(frame_index: int, frame_rate: float | None = None) -> float:
+    if frame_rate is None or frame_rate <= 0:
+        return float(frame_index)
+    return float(frame_index) / float(frame_rate)
+
+
+def extract_video_frame(
+    media_path: str | Path,
+    *,
+    output_path: str | Path,
+    frame_index: int | None = None,
+    timestamp: float | None = None,
+    ffmpeg_executable: str | Path | None = None,
+) -> Path:
+    media = Path(media_path).expanduser()
+    if not media.is_file():
+        raise FileNotFoundError(f"Video file not found: {media}")
+
+    ffmpeg = find_media_executable("ffmpeg", ffmpeg_executable)
+    if ffmpeg is None:
+        raise FileNotFoundError(
+            "FFmpeg was not found. Configure ffmpeg_executable or install FFmpeg/FFprobe."
+        )
+
+    destination = Path(output_path).expanduser()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+
+    command = [str(ffmpeg), "-y", "-hide_banner", "-loglevel", "error"]
+    if timestamp is not None:
+        command.extend(["-ss", str(timestamp), "-i", str(media), "-frames:v", "1"])
+    else:
+        if frame_index is None:
+            frame_index = 0
+        if frame_index < 0:
+            raise ValueError("Frame index must be zero or greater.")
+        command.extend(["-i", str(media), "-vf", f"select=eq(n\\,{frame_index})", "-frames:v", "1"])
+    command.append(str(destination))
+    result = subprocess.run(command, capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        message = (result.stderr or result.stdout).strip() or "ffmpeg frame extraction failed"
+        raise RuntimeError(f"FFmpeg could not extract a frame from {media}: {message}")
+    if not destination.exists() or destination.stat().st_size == 0:
+        raise RuntimeError(f"FFmpeg frame extraction produced no output: {destination}")
+    return destination
+
+
+def generate_video_thumbnail(
+    media_path: str | Path,
+    *,
+    output_path: str | Path,
+    frame_index: int = 0,
+    ffmpeg_executable: str | Path | None = None,
+) -> Path:
+    return extract_video_frame(
+        media_path,
+        output_path=output_path,
+        frame_index=frame_index,
+        ffmpeg_executable=ffmpeg_executable,
+    )
+
+
+def build_ffmpeg_export_command(
+    *,
+    output_path: str | Path,
+    frame_pattern: str,
+    frame_rate: float = 24.0,
+    codec: str = "libx264",
+    pixel_format: str = "yuv420p",
+    ffmpeg_executable: str | Path | None = None,
+) -> list[str]:
+    if ffmpeg_executable is not None:
+        ffmpeg = Path(ffmpeg_executable).expanduser()
+        if not ffmpeg.name:
+            raise FileNotFoundError(
+                "FFmpeg was not found. Configure ffmpeg_executable or install FFmpeg/FFprobe."
+            )
+    else:
+        ffmpeg = find_media_executable("ffmpeg", ffmpeg_executable)
+        if ffmpeg is None:
+            raise FileNotFoundError(
+                "FFmpeg was not found. Configure ffmpeg_executable or install FFmpeg/FFprobe."
+            )
+    destination_value = str(output_path) if isinstance(output_path, str) else str(Path(output_path).expanduser())
+    destination = Path(output_path).expanduser()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    command = [
+        str(ffmpeg),
+        "-y",
+        "-framerate",
+        str(max(frame_rate, 1.0)),
+        "-i",
+        str(frame_pattern),
+        "-c:v",
+        codec,
+        "-pix_fmt",
+        pixel_format,
+        "-movflags",
+        "+faststart",
+        destination_value,
+    ]
+    return command
+
+
+def export_video_from_frames(
+    frame_files: list[str | Path],
+    *,
+    output_path: str | Path,
+    frame_rate: float = 24.0,
+    codec: str = "libx264",
+    pixel_format: str = "yuv420p",
+    ffmpeg_executable: str | Path | None = None,
+) -> dict[str, Any]:
+    if not frame_files:
+        raise ValueError("At least one frame is required to export a video.")
+
+    ffmpeg = find_media_executable("ffmpeg", ffmpeg_executable)
+    if ffmpeg is None:
+        raise FileNotFoundError(
+            "FFmpeg was not found. Configure ffmpeg_executable or install FFmpeg/FFprobe."
+        )
+
+    destination = Path(output_path).expanduser()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    prefix = destination.parent / f".{destination.stem}.frames"
+    prefix.mkdir(parents=True, exist_ok=True)
+    for index, source in enumerate(frame_files):
+        frame_source = Path(source).expanduser()
+        if not frame_source.exists():
+            raise FileNotFoundError(f"Frame file does not exist: {frame_source}")
+        copied = prefix / f"frame_{index:04d}{frame_source.suffix.lower() or '.png'}"
+        if copied != frame_source:
+            shutil.copy2(frame_source, copied)
+
+    pattern = str(prefix / "frame_%04d.png")
+    command = build_ffmpeg_export_command(
+        output_path=destination,
+        frame_pattern=pattern,
+        frame_rate=frame_rate,
+        codec=codec,
+        pixel_format=pixel_format,
+        ffmpeg_executable=ffmpeg,
+    )
+    result = subprocess.run(command, capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        message = (result.stderr or result.stdout).strip() or "ffmpeg export failed"
+        raise RuntimeError(f"FFmpeg could not export video to {destination}: {message}")
+    if not destination.exists() or destination.stat().st_size == 0:
+        raise RuntimeError(f"FFmpeg export produced no output: {destination}")
+    return {"output_path": str(destination.resolve()), "frame_rate": float(frame_rate), "frame_count": len(frame_files)}
+
+
+def normalize_video_clip(
+    media_path: str | Path,
+    *,
+    expected_frame_count: int,
+    frame_rate_numerator: int,
+    frame_rate_denominator: int,
+    source_frame_rate: float | None = None,
+    expected_source_frame_count: int | None = None,
+    ffmpeg_executable: str | Path | None = None,
+    ffprobe_executable: str | Path | None = None,
+    cancel_event: threading.Event | None = None,
+    timeout_seconds: float = 1800,
+) -> dict[str, Any]:
+    if min(expected_frame_count, frame_rate_numerator, frame_rate_denominator) <= 0:
+        raise ValueError("Video frame count and frame rate must be positive.")
+    if (source_frame_rate is None) != (expected_source_frame_count is None):
+        raise ValueError(
+            "Source frame rate and expected source frame count must be provided together."
+        )
+    if source_frame_rate is not None and (
+        isinstance(source_frame_rate, bool)
+        or not math.isfinite(source_frame_rate)
+        or source_frame_rate <= 0
+    ):
+        raise ValueError("Source frame rate must be positive and finite.")
+    if expected_source_frame_count is not None and expected_source_frame_count <= 0:
+        raise ValueError("Expected source frame count must be positive.")
+    if timeout_seconds <= 0:
+        raise ValueError("Video normalization timeout must be greater than zero.")
+    if cancel_event is not None and cancel_event.is_set():
+        raise RuntimeError("Video normalization was cancelled before it started.")
+
+    source = Path(media_path).expanduser().resolve()
+    metadata = probe_media_file(source, ffprobe_executable=ffprobe_executable)
+    if metadata["has_video"] is not True:
+        raise ValueError(f"Generated clip has no video stream: {source}")
+    actual_frames = metadata["frame_count"]
+    if isinstance(actual_frames, bool) or not isinstance(actual_frames, int):
+        raise TypeError(f"Generated clip has no measurable frame count: {source}")
+
+    fps = frame_rate_numerator / frame_rate_denominator
+    actual_fps = metadata["frame_rate"]
+    source_fps = source_frame_rate if source_frame_rate is not None else fps
+    source_count = (
+        expected_source_frame_count
+        if expected_source_frame_count is not None
+        else expected_frame_count
+    )
+    if actual_fps is None or abs(actual_fps - source_fps) > 0.02:
+        raise ValueError(
+            f"Generated clip has frame rate {actual_fps}; expected {source_fps:g} fps."
+        )
+    if (
+        actual_frames == expected_frame_count
+        and source_count == expected_frame_count
+        and abs(source_fps - fps) <= 0.02
+    ):
+        return metadata
+    missing_frames = source_count - actual_frames
+    if not 0 <= missing_frames <= 3:
+        raise ValueError(
+            f"Generated clip has {actual_frames} frames; expected {source_count}. "
+            "Only a shortfall of up to three latent-decoding frames can be padded."
+        )
+    target_duration = expected_frame_count / fps
+    source_duration = source_count / source_fps
+    if abs(source_duration - target_duration) > 1 / source_fps:
+        raise ValueError(
+            "Generated clip duration cannot be conformed to the planned timeline duration: "
+            f"{source_duration:.6f}s source versus {target_duration:.6f}s target."
+        )
+
+    ffmpeg = find_media_executable("ffmpeg", ffmpeg_executable)
+    if ffmpeg is None:
+        raise FileNotFoundError(
+            "FFmpeg was not found. Configure ffmpeg_executable or install FFmpeg."
+        )
+    destination = source.with_name(f"{source.stem}.validated.mp4")
+    if destination.exists():
+        raise FileExistsError(f"Refusing to overwrite an existing normalized clip: {destination}")
+    temporary_output = destination.with_name(
+        f".{destination.stem}.{uuid.uuid4().hex}.tmp{destination.suffix}"
+    )
+    fps_text = f"{frame_rate_numerator}/{frame_rate_denominator}"
+    filter_graph = (
+        f"tpad=stop_mode=clone:stop={missing_frames},"
+        f"fps=fps={fps_text}:round=near,"
+        f"tpad=stop_mode=clone:stop={expected_frame_count},"
+        f"trim=end_frame={expected_frame_count},setpts=PTS-STARTPTS"
+    )
+    command = [
+        str(ffmpeg),
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(source),
+        "-map",
+        "0:v:0",
+        "-vf",
+        filter_graph,
+        "-an",
+        "-frames:v",
+        str(expected_frame_count),
+        "-r",
+        fps_text,
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-movflags",
+        "+faststart",
+        str(temporary_output),
+    ]
+    process = subprocess.Popen(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    deadline = time.monotonic() + timeout_seconds
+    try:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                process.terminate()
+                try:
+                    _, stderr = process.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    _, stderr = process.communicate()
+                raise RuntimeError(f"Video normalization was cancelled. {stderr.strip()[-2000:]}")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                process.kill()
+                _, stderr = process.communicate()
+                raise TimeoutError(
+                    f"Video normalization exceeded {timeout_seconds:g} seconds. "
+                    f"{stderr.strip()[-2000:]}"
+                )
+            try:
+                _, stderr = process.communicate(timeout=min(0.25, remaining))
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        if process.returncode != 0:
+            raise RuntimeError(
+                f"FFmpeg could not normalize the generated clip: {stderr.strip()[-4000:]}"
+            )
+        if not temporary_output.is_file() or temporary_output.stat().st_size == 0:
+            raise RuntimeError("FFmpeg completed without producing a non-empty normalized clip.")
+        normalized = probe_media_file(
+            temporary_output,
+            ffprobe_executable=ffprobe_executable,
+        )
+        if (
+            normalized["has_video"] is not True
+            or normalized["frame_count"] != expected_frame_count
+            or normalized["frame_rate"] is None
+            or abs(normalized["frame_rate"] - fps) > 0.02
+            or normalized["video_codec"] != "h264"
+            or normalized["has_audio"] is True
+        ):
+            raise ValueError(
+                "Normalized clip failed validation: expected "
+                f"{expected_frame_count} H.264 frames at {fps:g} fps without audio; got "
+                f"{normalized['frame_count']} frames at {normalized['frame_rate']} fps "
+                f"(codec={normalized['video_codec']}, audio={normalized['has_audio']})."
+            )
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("Video normalization was cancelled during output verification.")
+        os.replace(temporary_output, destination)
+        normalized["path"] = str(destination)
+        return normalized
+    finally:
+        if temporary_output.exists():
+            temporary_output.unlink()
+
+
+def assemble_video_clips(
+    clips: Sequence[tuple[str | Path, int]],
+    *,
+    output_path: str | Path,
+    width: int,
+    height: int,
+    frame_rate_numerator: int,
+    frame_rate_denominator: int,
+    total_frames: int,
+    ffmpeg_executable: str | Path | None = None,
+    ffprobe_executable: str | Path | None = None,
+    soundtrack_path: str | Path | None = None,
+    cancel_event: threading.Event | None = None,
+    timeout_seconds: float = 1800,
+) -> dict[str, Any]:
+    if not clips:
+        raise ValueError("At least one video clip is required for assembly.")
+    if min(width, height, frame_rate_numerator, frame_rate_denominator, total_frames) <= 0:
+        raise ValueError("Video dimensions, frame rate and frame count must be positive.")
+    if sum(frame_count for _, frame_count in clips) != total_frames:
+        raise ValueError("Clip frame counts must sum to the exact target timeline length.")
+    if timeout_seconds <= 0:
+        raise ValueError("Assembly timeout must be greater than zero.")
+    if cancel_event is not None and cancel_event.is_set():
+        raise RuntimeError("Video assembly was cancelled before it started.")
+
+    ffmpeg = find_media_executable("ffmpeg", ffmpeg_executable)
+    if ffmpeg is None:
+        raise FileNotFoundError(
+            "FFmpeg was not found. Configure ffmpeg_executable or install FFmpeg."
+        )
+    fps = frame_rate_numerator / frame_rate_denominator
+    for clip_path, expected_frames in clips:
+        if expected_frames <= 0:
+            raise ValueError("Every timeline clip must contain at least one frame.")
+        metadata = probe_media_file(clip_path, ffprobe_executable=ffprobe_executable)
+        if metadata["has_video"] is not True:
+            raise ValueError(f"Timeline input has no video stream: {clip_path}")
+        if metadata["frame_count"] != expected_frames:
+            raise ValueError(
+                f"Timeline input {clip_path} has {metadata['frame_count']} frames; "
+                f"expected {expected_frames}."
+            )
+        actual_fps = metadata["frame_rate"]
+        if actual_fps is None or abs(actual_fps - fps) > 0.02:
+            raise ValueError(
+                f"Timeline input {clip_path} has frame rate {actual_fps}; expected {fps:g} fps."
+            )
+    soundtrack = Path(soundtrack_path).expanduser().resolve() if soundtrack_path else None
+    if soundtrack is not None:
+        soundtrack_metadata = probe_media_file(
+            soundtrack,
+            ffprobe_executable=ffprobe_executable,
+        )
+        if soundtrack_metadata["has_audio"] is not True:
+            raise ValueError(f"Soundtrack input has no audio stream: {soundtrack}")
+
+    destination = Path(output_path).expanduser().resolve()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.exists():
+        raise FileExistsError(f"Refusing to overwrite an existing final video: {destination}")
+    temporary_output = destination.with_name(
+        f".{destination.stem}.{uuid.uuid4().hex}.tmp{destination.suffix or '.mp4'}"
+    )
+    fps_text = f"{frame_rate_numerator}/{frame_rate_denominator}"
+    command = [str(ffmpeg), "-y", "-hide_banner", "-loglevel", "error"]
+    for clip_path, _ in clips:
+        command.extend(["-i", str(Path(clip_path).expanduser().resolve())])
+    if soundtrack is not None:
+        command.extend(["-stream_loop", "-1", "-i", str(soundtrack)])
+    filter_parts: list[str] = []
+    labels: list[str] = []
+    for index, (_, frame_count) in enumerate(clips):
+        label = f"clip{index}"
+        filter_parts.append(
+            f"[{index}:v:0]trim=end_frame={frame_count},setpts=PTS-STARTPTS,"
+            f"fps=fps={fps_text}:round=near,trim=end_frame={frame_count},"
+            f"setpts=PTS-STARTPTS,scale={width}:{height}:"
+            "force_original_aspect_ratio=decrease,"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p[{label}]"
+        )
+        labels.append(f"[{label}]")
+    filter_parts.append(
+        f"{''.join(labels)}concat=n={len(clips)}:v=1:a=0[outv]"
+    )
+    command.extend(["-filter_complex", ";".join(filter_parts), "-map", "[outv]"])
+    if soundtrack is None:
+        command.append("-an")
+    else:
+        audio_input_index = len(clips)
+        duration_seconds = total_frames / fps
+        fade_duration = min(2.0, duration_seconds)
+        fade_start = duration_seconds - fade_duration
+        filter_parts[-1] += (
+            f";[{audio_input_index}:a:0]atrim=duration={duration_seconds:.9f},"
+            "asetpts=PTS-STARTPTS,"
+            f"afade=t=out:st={fade_start:.9f}:d={fade_duration:.9f}[outa]"
+        )
+        command[command.index("-filter_complex") + 1] = ";".join(filter_parts)
+        command.extend(["-map", "[outa]", "-c:a", "aac", "-b:a", "192k"])
+    command.extend(
+        [
+            "-frames:v",
+            str(total_frames),
+            "-r",
+            fps_text,
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            str(temporary_output),
+        ]
+    )
+    process = subprocess.Popen(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    deadline = time.monotonic() + timeout_seconds
+    try:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                process.terminate()
+                try:
+                    _, stderr = process.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    _, stderr = process.communicate()
+                raise RuntimeError(f"Video assembly was cancelled. {stderr.strip()[-2000:]}")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                process.kill()
+                _, stderr = process.communicate()
+                raise TimeoutError(
+                    f"Video assembly exceeded {timeout_seconds:g} seconds. "
+                    f"{stderr.strip()[-2000:]}"
+                )
+            try:
+                _, stderr = process.communicate(timeout=min(0.25, remaining))
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        if process.returncode != 0:
+            raise RuntimeError(
+                f"FFmpeg could not assemble the timeline: {stderr.strip()[-4000:]}"
+            )
+        if not temporary_output.is_file() or temporary_output.stat().st_size == 0:
+            raise RuntimeError("FFmpeg completed without producing a non-empty video.")
+        result_metadata = validate_exported_video(
+            temporary_output,
+            ffprobe_executable=ffprobe_executable,
+        )
+        expected_width, expected_height = width, height
+        audio_streams = result_metadata.get("audio_streams")
+        audio_duration = None
+        audio_stream_count = 0
+        if _is_audio_stream_list(audio_streams):
+            audio_stream_count = len(audio_streams)
+            if soundtrack is not None and audio_stream_count == 1:
+                audio_duration = _coerce_float(audio_streams[0].get("duration"))
+        if (
+            result_metadata["frame_count"] != total_frames
+            or result_metadata["width"] != expected_width
+            or result_metadata["height"] != expected_height
+            or result_metadata["frame_rate"] is None
+            or abs(result_metadata["frame_rate"] - fps) > 0.02
+            or result_metadata["video_codec"] != "h264"
+            or result_metadata["has_audio"] is not (soundtrack is not None)
+            or (
+                soundtrack is not None
+                and result_metadata.get("audio_codec") != "aac"
+            )
+            or (
+                soundtrack is not None
+                and audio_stream_count != 1
+            )
+            or (
+                soundtrack is not None
+                and (
+                    audio_duration is None
+                    or abs(audio_duration - total_frames / fps) > 0.1
+                )
+            )
+        ):
+            raise ValueError(
+                "FFmpeg output failed delivery validation: expected "
+                f"{total_frames} H.264 frames at {fps:g} fps and {width}x{height} with "
+                f"{'AAC audio' if soundtrack is not None else 'no audio'}; got "
+                f"{result_metadata['frame_count']} frames at {result_metadata['frame_rate']} "
+                f"fps and {result_metadata['width']}x{result_metadata['height']} "
+                f"(video codec={result_metadata['video_codec']}, "
+                f"audio={result_metadata['has_audio']}, "
+                f"audio codec={result_metadata.get('audio_codec')}, "
+                f"audio duration={audio_duration})."
+            )
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("Video assembly was cancelled during output verification.")
+        try:
+            decode_result = subprocess.run(
+                [
+                    str(ffmpeg),
+                    "-v",
+                    "error",
+                    "-i",
+                    str(temporary_output),
+                    "-f",
+                    "null",
+                    "-",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=timeout_seconds,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise TimeoutError(
+                f"FFmpeg could not decode the assembled video within {timeout_seconds:g} seconds."
+            ) from exc
+        if decode_result.returncode != 0:
+            raise RuntimeError(
+                "FFmpeg could not fully decode the assembled video: "
+                f"{decode_result.stderr.strip()[-4000:]}"
+            )
+        os.replace(temporary_output, destination)
+        result_metadata["path"] = str(destination)
+        return result_metadata
+    finally:
+        if temporary_output.exists():
+            temporary_output.unlink()
+
+
+def validate_exported_video(
+    media_path: str | Path,
+    *,
+    ffprobe_executable: str | Path | None = None,
+) -> dict[str, Any]:
+    metadata = probe_media_file(media_path, ffprobe_executable=ffprobe_executable)
+    if not metadata.get("has_video"):
+        raise ValueError(f"Exported media is missing a video stream: {media_path}")
+    size = metadata.get("file_size")
+    if size is None or size <= 0:
+        raise ValueError(f"Exported media file is empty or unreadable: {media_path}")
+    return metadata
+
+
+def read_media_metadata_by_path(
+    media_path: str | Path,
+    *,
+    ffprobe_executable: str | Path | None = None,
+) -> dict[str, Any]:
+    return read_media_metadata(media_path, ffprobe_executable=ffprobe_executable)

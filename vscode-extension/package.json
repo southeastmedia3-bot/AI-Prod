@@ -1,0 +1,83 @@
+{
+  "name": "ai-production-pipeline-studio",
+  "displayName": "AI Production Pipeline Studio",
+  "description": "Submit and monitor local Blender and ComfyUI production tasks from VS Code.",
+  "version": "0.1.0",
+  "publisher": "local-studio",
+  "license": "UNLICENSED",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onCommand:aiProductionStudio.connect",
+    "onCommand:aiProductionStudio.submitTask",
+    "onCommand:aiProductionStudio.watchTask",
+    "onCommand:aiProductionStudio.cancelTask",
+    "onCommand:aiProductionStudio.openArtifacts",
+    "onCommand:aiProductionStudio.reviewScripts",
+    "onCommand:aiProductionStudio.showDiagnostics"
+  ],
+  "main": "./out/src/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "aiProductionStudio.connect",
+        "title": "AI Production Studio: Configure Connection"
+      },
+      {
+        "command": "aiProductionStudio.submitTask",
+        "title": "AI Production Studio: Submit Production Task"
+      },
+      {
+        "command": "aiProductionStudio.watchTask",
+        "title": "AI Production Studio: Watch Task Progress"
+      },
+      {
+        "command": "aiProductionStudio.cancelTask",
+        "title": "AI Production Studio: Cancel Task"
+      },
+      {
+        "command": "aiProductionStudio.openArtifacts",
+        "title": "AI Production Studio: Open Task Artifacts"
+      },
+      {
+        "command": "aiProductionStudio.reviewScripts",
+        "title": "AI Production Studio: Diff Scripts"
+      },
+      {
+        "command": "aiProductionStudio.showDiagnostics",
+        "title": "AI Production Studio: Connection Diagnostics"
+      }
+    ],
+    "configuration": {
+      "title": "AI Production Pipeline Studio",
+      "properties": {
+        "aiProductionStudio.apiBaseUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:8765",
+          "description": "Loopback URL of the desktop application's authenticated local API."
+        },
+        "aiProductionStudio.pollIntervalMs": {
+          "type": "integer",
+          "default": 1500,
+          "minimum": 500,
+          "maximum": 60000,
+          "description": "Interval used while watching task progress."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p .",
+    "vscode:prepublish": "npm run compile",
+    "test": "npm run compile && node --test out/test/client.test.js"
+  },
+  "devDependencies": {
+    "@types/node": "^20.17.0",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.7.0"
+  }
+}

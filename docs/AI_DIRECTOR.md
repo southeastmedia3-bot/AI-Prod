@@ -1,0 +1,220 @@
+# AI Director implementation status
+
+The AI Director tab is an incremental local-first implementation, not a finished
+autonomous film-generation system.
+
+## Available now
+
+- Enter a brief, select a deliverable, exact duration, supported UI frame-rate
+  option and output resolution.
+- Create an editable Pydantic-validated production plan with scenes, shots,
+  prompts, workflow requirements, generation-job records, timeline clips, export
+  settings and validation checks.
+- Optionally generate scene descriptions, shot breakdowns, continuity notes and
+  storyboard prompts with a locally hosted Qwen model through an
+  OpenAI-compatible chat-completions API. Configure the loopback base URL and
+  model identifier in **Configure paths**; use the identifier returned by the
+  server's `/v1/models` endpoint. The adapter requests structured JSON using
+  the plan's Pydantic-derived JSON Schema, so the endpoint must support
+  `response_format.type = "json_schema"`. The network request runs in a worker
+  thread; the plan is schema-validated before it is saved.
+- Qwen-generated creative details cannot alter shot IDs, scene assignments,
+  rational frame rate, frame ranges, or total duration. The deterministic
+  planner remains available and does not require a model server.
+- Edit and persist each shot prompt before approving the generation jobs.
+- To find a saved prompt, open **AI Director**, choose the plan in the plan
+  picker, and select a row in the **Shot** table. Its full prompt appears in
+  the editor below the table; use **Save selected shot prompt** to persist
+  edits. The lower details pane shows the complete validated plan JSON and
+  provenance. After generation, select a shot and use **Open selected shot
+  output**, or use **Open final video** after assembly.
+- Allocate shot frame ranges contiguously against the selected rational timebase.
+  Durations that cannot be represented as an integer number of frames are
+  rejected rather than silently rounded.
+- Preserve explicit timed beats when they are written one per line with a
+  trailing range such as `Macro hinge detail (0–5s).` Each range becomes one
+  shot, must be contiguous from zero through the selected duration, and must
+  land on whole frames at the selected frame rate. Qwen receives those exact
+  shot IDs, beat descriptions, and frame boundaries; it only enriches creative
+  text and prompts.
+- Persist and reopen plans in the same SQLite database as the durable task queue.
+- When a local ComfyUI API workflow is configured, check its prompt mappings,
+  server health and workflow node classes asynchronously. Explicitly approve
+  before queuing one ComfyUI task per planned shot.
+- Select **Shot output** to route storyboard images and video clips independently.
+  Configure the image and video API workflow paths separately under
+  **Configure paths**; a legacy workflow is used only when its declared output
+  type matches the selected route. Each workflow's JSON defines its own prompt
+  mappings; the shared settings mappings are retained only for legacy workflows.
+  Image shots use image-generation tasks and do not enter video assembly.
+- Video workflows can declare `"output_type": "video"` and provide explicit
+  numeric `video_inputs.frame_count` and `video_inputs.frame_rate` mappings.
+  The Director sends each shot's exact planned frame count and rational-plan
+  frame rate to that workflow. Video tasks require FFprobe and fail visibly
+  unless exactly one video is produced with the planned frame count and frame
+  rate. Wan2.2's temporal decoder can return up to three fewer frames than the
+  request; the Studio pads only that bounded shortfall by cloning the final
+  frame, then validates the normalized clip.
+- After all video shots complete, **Assemble final video** queues a dependent
+  assembly task only after the user checks an explicit confirmation that every
+  generated shot has been visually reviewed and accepted. FFmpeg concatenates
+  clips in timeline order, normalizes them to the plan's dimensions and rational
+  frame rate, and writes an H.264 MP4. The output is checked for exact frame
+  count, dimensions, frame rate, codec, audio
+  policy and complete FFmpeg decode before it is marked complete. By default,
+  the video remains silent. An optional soundtrack can be selected in the
+  Director panel; the source must contain audio, is looped or trimmed to the
+  timeline duration, faded out over the final two seconds, and encoded as AAC.
+  The selected source path is saved with the plan. Output is stored under the
+  configured `data_dir/output/director/<plan-id>`; this workspace configures
+  `data_dir` to `outputs/studio-data`.
+- Track task status and verified output paths in the saved plan. Double-click
+  a shot row to open its first verified output.
+
+## Workspace model profiles
+
+The local image pilot is `config/qwen_image_fp8_api.json`. Its ComfyUI node
+classes and required inputs were checked against the running server's live
+`/object_info` schema. The profile uses Qwen-Image FP8 with a 16:9, 1664x928
+latent and 50 sampling steps. Put the diffusion model, Qwen 2.5-VL FP8 text
+encoder and Qwen image VAE in the project directories configured by
+`config/wan2.2_extra_model_paths.yaml`:
+`models/qwen-image/diffusion_models`,
+`models/qwen-image/text_encoders`, and `models/qwen-image/vae`.
+Those Qwen weights are not installed yet, and no Qwen still has been generated;
+the profile is not considered operational until a local run produces a
+decodable image. RTX 3090 memory use and run time therefore remain unverified.
+
+The Director keeps storyboard-image generation separate from Wan video
+generation. The image workflow can be selected now, but do not approve a Qwen
+job until its model files have been installed and the live preflight succeeds.
+
+## Workspace Wan2.2 profile
+
+This workspace includes an API-format ComfyUI workflow at
+`config/wan2.2_ti2v_video_api.json` and a model-path configuration at
+`config/wan2.2_extra_model_paths.yaml`. The profile uses Wan2.2 TI2V 5B for
+text-to-video and image-to-video at up to 720p; the official Wan model page
+describes 24-fps generation. The Studio workflow sets the saved clip's frame
+rate from the exact timeline plan.
+
+For quick drafts, `config/wan2.2_ti2v_video_fast_preview_api.json` keeps the
+planned clip frame counts and frame rate but renders at 640x352 with 8 sampling
+steps. This substantially reduces render cost; expect less fine detail and
+upscaling softness in the final 1080p assembly. Use the standard workflow for
+final-quality shots.
+
+An image-guided fast preview workflow is also available at
+`config/wan2.2_ti2v_image_guided_fast_preview_api.json`. It reads
+`outputs/comfyui-input/headphones-cg-reference.png` as the starting frame and
+conditions Wan2.2 on that consistent, unbranded headphone design. The reference
+is a generated Blender concept model, not a reconstruction of a specific
+commercial product. Review a short image-guided test before using it for a full
+campaign render; image conditioning can improve design continuity but does not
+guarantee motion or exact detail preservation.
+
+The matching 1280x704, 20-step quality profile is
+`config/wan2.2_ti2v_image_guided_video_api.json`. Test short clips with it before
+queueing a long campaign, since the quality profile is substantially slower.
+
+For a deterministic unbranded CGI alternative, `scripts/render_headphones_cg.py`
+builds the Blender headphone concept and `scripts/render_headphones_cg_campaign.py`
+animates a four-shot 30-second camera move. It renders PNG frames in Blender and
+encodes them to H.264 with FFmpeg. Example from the workspace root:
+
+```powershell
+& "C:\Program Files\Blender Foundation\Blender 5.2\blender.exe" --background `
+  --python scripts\render_headphones_cg_campaign.py -- `
+  outputs\studio-data\output\headphones-cg.mp4 --ffmpeg `
+  "C:\path\to\ffmpeg.exe"
+```
+
+The script defaults to 900 frames at 1920x1080 and 30 fps. Shorter pilot renders
+can specify `--frames`, `--width` and `--height`. The CGI concept is not a
+specific product reconstruction, has no audio or campaign copy, and should be
+reviewed before being treated as a finished branded advertisement.
+
+The same fixed preset can be queued in the desktop app: select **Add task**,
+choose **Blender CGI headphones campaign (30s)**, then choose a render profile:
+**Draft** renders at 960x540 for faster review, while **Final** renders at
+1920x1080. Both retain the complete 900-frame, 30-fps, 30-second animation.
+Configure Blender, FFmpeg and FFprobe under **Configure paths** first. The task
+can be cancelled from the queue and stores a profile-named MP4 and `.blend`
+project in the task output folder. It is only marked complete after FFprobe
+checks the exact frame count, selected dimensions, 30 fps, H.264 video-only
+output and FFmpeg decodes the complete file. A draft is not a full-resolution
+delivery. The task is a fixed headphones preset; its description does not
+customize the product, creative brief, branding or soundtrack. The campaign
+timeout is configurable in **Configure paths**. Render progress reports the
+current frame and encoding stage in the durable task queue; cancelling or
+timing out terminates Blender and removes incomplete frame-sequence/output files.
+
+The Wan diffusion model, VAE and FP8 text encoder live under
+`models/wan2.2/{diffusion_models,vae,text_encoders}` and are excluded from Git.
+ComfyUI's project input/output/temp/user folders and the Studio's runtime data
+are kept under `outputs/`. The Studio's small machine-local settings file stays
+in `%LOCALAPPDATA%` and points to these workspace paths. Wan2.2 is released
+under Apache-2.0; verify upstream terms before redistributing model files.
+
+For a video workflow, wrap the ComfyUI API prompt graph in a JSON object with
+these mappings (replace the node IDs and input names with ones from that graph):
+
+```json
+{
+  "workflow": {},
+  "prompt_inputs": {
+    "positive": {"node_id": "<positive-prompt-node>", "input": "<text-input>"}
+  },
+  "output_type": "video",
+  "video_inputs": {
+    "frame_count": {"node_id": "<frame-count-node>", "input": "<integer-input>"},
+    "frame_rate": {"node_id": "<frame-rate-node>", "input": "<numeric-input>"}
+  }
+}
+```
+
+The frame-count and frame-rate mappings must target separate numeric inputs in
+the API workflow. The `workflow` object must be the full exported API graph,
+including an output node that saves a video file.
+For ComfyUI's current `SaveVideo` node, encode its dynamic output selection in
+the API prompt inputs as `"format": "mp4"` and `"format.codec": "h264"`; the
+nested widget-value object from a UI workflow is not the API prompt shape.
+
+## Current limitations and blockers
+
+- Qwen planning requires an already-running local OpenAI-compatible endpoint
+  and an installed/loaded model. Cloud endpoints and non-loopback hosts are
+  rejected to keep production briefs local.
+- Qwen output must match the validated scene/shot schema and is limited to 100
+  shots per request; invalid or unreachable responses fail visibly without
+  saving a partial plan.
+- The deterministic planner does not call an LLM or infer a creative brief.
+- Briefs without explicit timed-beat lines use default five-second shot
+  segmentation. This is an editorial planning preference, not a verified model
+  duration limit.
+- Other video models still need a compatible ComfyUI API-format workflow,
+  installed model files and any required custom nodes. The preflight validates
+  declared prompt/frame-count/frame-rate mappings and available nodes, but does
+  not inspect model licenses or guarantee hardware fit.
+- Assembly currently uses hard cuts and produces a silent track. No music/SFX,
+  voiceover, subtitles, end-card typography or transitions are mixed into the
+  export yet.
+- Production-quality generation still needs a real per-shot run of the
+  headphones brief; the synthetic-clip and mocked tests do not establish visual
+  quality, consistency between shots or prompt adherence.
+- Paid remote providers, remote model catalogues, arbitrary custom-node
+  installation, model comparison and workflow-library scanning are not part of
+  this slice.
+
+## Running and testing
+
+Launch with the existing command:
+
+```powershell
+.\.venv\Scripts\python.exe -m ai_production_pipeline_studio
+```
+
+The plan and storage behavior is covered by `tests/test_director.py` and the
+Director-related cases in `tests/test_storage.py`. Real ComfyUI generation is
+available only when a local server, a compatible API workflow, required nodes and
+usable model files are installed and verified on that machine.

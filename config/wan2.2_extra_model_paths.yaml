@@ -1,0 +1,11 @@
+wan22_project:
+  base_path: ..
+  diffusion_models: models/wan2.2/diffusion_models/
+  text_encoders: models/wan2.2/text_encoders/
+  vae: models/wan2.2/vae/
+
+qwen_image_project:
+  base_path: ..
+  diffusion_models: models/qwen-image/diffusion_models/
+  text_encoders: models/qwen-image/text_encoders/
+  vae: models/qwen-image/vae/
