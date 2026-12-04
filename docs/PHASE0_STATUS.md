@@ -41,10 +41,17 @@ Verified with automated tests and an off-screen screenshot. These changes have n
 yet been run against live ComfyUI or Qwen, or clicked through by hand. Picture
 warning thresholds were set from about twenty earlier local renders.
 
+## Titles and end card (2026-12-04)
+
+Timed titles and an end card are drawn during final assembly and can be changed
+afterwards without rendering shots again (see `AI_DIRECTOR.md`). Tests are in
+`tests/test_titles.py`, including real FFmpeg renders and an assembly through the
+task engine using synthetic clips. Not yet tried by hand in the app window.
+
 ## Open, in suggested order
 
 1. Live check of the shot review loop, then a 30 s ad made only with the app.
-2. Titles, end card, transitions, voiceover, subtitles.
+2. Transitions, voiceover, subtitles, a logo on the end card.
 3. Continuity between split shots (for example, start from the previous last frame).
 4. Picture checks do not detect blur, murky pictures or wrong subject matter.
 5. The Director panel still scrolls on a 1920x1080 screen.

@@ -5,6 +5,7 @@ import math
 import os
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -12,6 +13,9 @@ from collections.abc import Sequence
 from itertools import pairwise
 from pathlib import Path
 from typing import Any, TypeGuard, cast
+
+from ai_production_pipeline_studio.director import EndCard, TitleCue
+from ai_production_pipeline_studio.titles import build_title_filter
 
 
 def _as_path(value: str | Path | None) -> Path | None:
@@ -647,6 +651,8 @@ def assemble_video_clips(
     ffmpeg_executable: str | Path | None = None,
     ffprobe_executable: str | Path | None = None,
     soundtrack_path: str | Path | None = None,
+    titles: Sequence[TitleCue] = (),
+    end_card: EndCard | None = None,
     cancel_event: threading.Event | None = None,
     timeout_seconds: float = 1800,
 ) -> dict[str, Any]:
@@ -717,9 +723,28 @@ def assemble_video_clips(
             f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p[{label}]"
         )
         labels.append(f"[{label}]")
+    has_text = bool(titles) or end_card is not None
+    concat_label = "[joined]" if has_text else "[outv]"
     filter_parts.append(
-        f"{''.join(labels)}concat=n={len(clips)}:v=1:a=0[outv]"
+        f"{''.join(labels)}concat=n={len(clips)}:v=1:a=0{concat_label}"
     )
+    text_directory: tempfile.TemporaryDirectory[str] | None = None
+    if has_text:
+        text_directory = tempfile.TemporaryDirectory(prefix=".titles-", dir=destination.parent)
+        try:
+            chain = build_title_filter(
+                Path(text_directory.name),
+                titles=titles,
+                end_card=end_card,
+                width=width,
+                height=height,
+                total_frames=total_frames,
+                frames_per_second=fps,
+            )
+        except BaseException:
+            text_directory.cleanup()
+            raise
+        filter_parts.append(f"[joined]{chain}[outv]")
     command.extend(["-filter_complex", ";".join(filter_parts), "-map", "[outv]"])
     if soundtrack is None:
         command.append("-an")
@@ -750,12 +775,18 @@ def assemble_video_clips(
             str(temporary_output),
         ]
     )
-    process = subprocess.Popen(
-        command,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
+    try:
+        process = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            cwd=text_directory.name if text_directory else None,
+        )
+    except OSError:
+        if text_directory:
+            text_directory.cleanup()
+        raise
     deadline = time.monotonic() + timeout_seconds
     try:
         while True:
@@ -867,6 +898,8 @@ def assemble_video_clips(
     finally:
         if temporary_output.exists():
             temporary_output.unlink()
+        if text_directory:
+            text_directory.cleanup()
 
 
 def validate_exported_video(

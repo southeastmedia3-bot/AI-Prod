@@ -579,6 +579,8 @@ class TaskEngine:
                     "Verify every shot clip and its exact frame target.",
                     "Normalize clips to the planned output dimensions and frame rate.",
                     "Concatenate clips in timeline order and encode H.264 MP4.",
+                    f"Draw {len(plan.titles)} title(s)"
+                    + (" and the end card." if plan.end_card else "; no end card."),
                     (
                         f"Mix soundtrack {soundtrack.name} to the exact timeline duration."
                         if soundtrack is not None
@@ -605,6 +607,8 @@ class TaskEngine:
             ffmpeg_executable=self.settings.ffmpeg_executable,
             ffprobe_executable=self.settings.ffprobe_executable,
             soundtrack_path=soundtrack,
+            titles=plan.titles,
+            end_card=plan.end_card,
             cancel_event=cancellation,
             timeout_seconds=self.settings.comfyui_execution_timeout_seconds,
         )
@@ -637,7 +641,9 @@ class TaskEngine:
                             f"{result['frame_count']} frames, {result['width']}x"
                             f"{result['height']}, {result['frame_rate']} fps, "
                             f"{result['video_codec']}, "
-                            f"{'with AAC audio' if result.get('has_audio') else 'without audio'}."
+                            f"{'with AAC audio' if result.get('has_audio') else 'without audio'}; "
+                            f"{len(plan.titles)} title(s), "
+                            f"{'with' if plan.end_card else 'no'} end card."
                         ),
                     ),
                 ],

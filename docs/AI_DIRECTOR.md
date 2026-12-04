@@ -101,6 +101,28 @@ lists shots whose current take has not been opened since the app started.
 earlier completed take current again, restores its prompt, and requires the final
 video to be assembled again. **Show plan JSON** reveals the full plan.
 
+## Titles and end card
+
+**Titles and end card…** edits the on-screen text drawn during final assembly. No
+shot is rendered again. Enter one title per line with its time in seconds:
+
+```text
+Meet Aero (0-3s)
+top: Forty hours of battery (9-13s)
+```
+
+Titles sit at the bottom unless a line starts with `top:` or `center:`. Long text
+wraps, and titles fade in and out. Two titles cannot share a position and a time.
+
+The end card has a headline and an optional second line. It covers the last
+seconds of the timeline over heavily dimmed footage, so the video length does not
+change; titles cannot overlap it. Shots under the end card are still rendered.
+
+Text can be changed after assembly. The previous final video stays on disk and is
+listed in the plan; assemble again to make the new one. Text uses Segoe UI Bold or
+Arial Bold from the Windows Fonts folder, so scripts those fonts lack will not
+display. Logos, custom fonts and colours are not supported.
+
 ## When ComfyUI is unavailable
 
 A task that finds ComfyUI offline waits and resumes by itself when the API answers
@@ -245,9 +267,9 @@ nested widget-value object from a UI workflow is not the API prompt shape.
   installed model files and any required custom nodes. The preflight validates
   declared prompt/frame-count/frame-rate mappings and available nodes, but does
   not inspect model licenses or guarantee hardware fit.
-- Assembly currently uses hard cuts and produces a silent track. No music/SFX,
-  voiceover, subtitles, end-card typography or transitions are mixed into the
-  export yet.
+- Assembly uses hard cuts. The video is silent unless a soundtrack is selected.
+  Voiceover, separate sound effects, subtitles, logos and transitions are not
+  added to the export.
 - Production-quality generation still needs a real per-shot run of the
   headphones brief; the synthetic-clip and mocked tests do not establish visual
   quality, consistency between shots or prompt adherence.

@@ -41,6 +41,7 @@ from ai_production_pipeline_studio.director import (
     ShotPlan,
     ShotStatus,
     build_production_plan,
+    format_seconds,
 )
 from ai_production_pipeline_studio.integrations.comfyui import (
     ComfyUIConnectionError,
@@ -58,6 +59,8 @@ from ai_production_pipeline_studio.model_routing import (
 from ai_production_pipeline_studio.qwen import create_qwen_shot_plan
 from ai_production_pipeline_studio.storage import TaskStore
 from ai_production_pipeline_studio.tasks import ProductionTask, TaskKind, TaskStatus
+from ai_production_pipeline_studio.titles import find_title_font
+from ai_production_pipeline_studio.titles_ui import TitlesDialog
 
 logger = logging.getLogger(__name__)
 
@@ -414,10 +417,22 @@ class DirectorPanel(QWidget):
             "tests/test_director_ui.py::test_soundtrack_selection_is_persisted",
             "Removes the selected optional audio source from the plan.",
         )
+        self.titles_button = QPushButton("Titles and end card…")
+        self._wire_button(
+            self.titles_button,
+            "director.edit_titles",
+            "Edit titles and end card",
+            self._edit_titles,
+            "tests/test_titles.py::test_saving_titles_after_assembly_allows_a_new_final_video",
+            "Saves on-screen text for final assembly; an existing final video must be rebuilt.",
+            preconditions=("A Director video plan is selected and assembly is not running.",),
+        )
+        self.titles_button.setEnabled(False)
         soundtrack_row = QHBoxLayout()
         soundtrack_row.addWidget(self.soundtrack_path, 1)
         soundtrack_row.addWidget(self.select_soundtrack_button)
         soundtrack_row.addWidget(self.clear_soundtrack_button)
+        soundtrack_row.addWidget(self.titles_button)
         self.plan_details = QPlainTextEdit()
         self.plan_details.setReadOnly(True)
         self.plan_details.setPlaceholderText("Validated plan JSON and provenance appear here.")
@@ -879,6 +894,7 @@ class DirectorPanel(QWidget):
             self.soundtrack_path.clear()
             self.select_soundtrack_button.setEnabled(False)
             self.clear_soundtrack_button.setEnabled(False)
+            self.titles_button.setEnabled(False)
             self.plan_details.clear()
             self.plan_summary.setText("Create a plan to see its editable shot breakdown.")
             return
@@ -942,6 +958,7 @@ class DirectorPanel(QWidget):
                 if plan.final_video_path
                 else "Shot outputs are not yet assembled into a finished video."
             )
+            + (f" On-screen text: {_describe_titles(plan)}." if _has_text(plan) else "")
         )
         details = plan.model_dump_json(indent=2)
         if self.plan_details.toPlainText() != details:  # Rewriting would reset the scroll.
@@ -955,6 +972,11 @@ class DirectorPanel(QWidget):
             soundtrack_editable and plan.soundtrack_path is not None
         )
         self.save_prompt_button.setEnabled(_is_editable(plan) and bool(plan.shots))
+        # Storyboard images are never assembled, so they cannot carry on-screen text.
+        storyboard = any(shot.task_id for shot in plan.shots) and any(
+            job.task != "video_clip" for job in plan.generation_jobs
+        )
+        self.titles_button.setEnabled(not storyboard and not self._assembly_is_active(plan))
         settings = self.settings_provider()
         output_type = self._selected_output_type()
         try:
@@ -1295,6 +1317,45 @@ class DirectorPanel(QWidget):
             QMessageBox.warning(self, "Could not clear soundtrack", str(exc))
             return
         self._display_plan(self.current_plan_id)
+
+    def _assembly_is_active(self, plan: ProductionPlan) -> bool:
+        if plan.assembly_task_id is None:
+            return False
+        task = self.store.get_task(plan.assembly_task_id)
+        return task is not None and task.status not in {
+            TaskStatus.COMPLETED,
+            TaskStatus.FAILED,
+            TaskStatus.CANCELLED,
+        }
+
+    def _edit_titles(self) -> None:
+        if self.current_plan_id is None:
+            return
+        plan = self.store.get_director_plan(self.current_plan_id)
+        if plan is None:
+            QMessageBox.warning(self, "Plan unavailable", "The selected plan no longer exists.")
+            return
+        dialog = TitlesDialog(plan, self)
+        if dialog.exec() != TitlesDialog.DialogCode.Accepted:
+            return
+        changed = (dialog.titles, dialog.end_card) != (plan.titles, plan.end_card)
+        if changed and plan.final_video_path is not None:
+            answer = QMessageBox.question(
+                self,
+                "Replace the final video?",
+                "The current final video stays on disk, but it does not have these changes. "
+                "Assemble again to make a new one. Save?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        try:
+            self.store.set_director_titles(plan.plan_id, dialog.titles, dialog.end_card)
+        except (sqlite3.Error, KeyError, ValueError) as exc:
+            QMessageBox.warning(self, "Could not save titles", str(exc))
+            return
+        self.refresh_plan_picker(select_plan_id=plan.plan_id)
 
     def refresh_current_plan(self) -> None:
         self.refresh_dependency_status()
@@ -1678,6 +1739,12 @@ class DirectorPanel(QWidget):
                     f"The selected media contains no audio stream: {soundtrack}",
                 )
                 return
+        if _has_text(plan):
+            try:
+                find_title_font()
+            except FileNotFoundError as exc:
+                QMessageBox.warning(self, "Titles cannot be drawn", str(exc))
+                return
         confirmation = QMessageBox(self)
         confirmation.setIcon(QMessageBox.Icon.Question)
         confirmation.setWindowTitle("Review shots before assembly")
@@ -1695,6 +1762,8 @@ class DirectorPanel(QWidget):
         ]
         if unopened:
             notes.append(f"Not opened since the app started: shot {', '.join(unopened)}.")
+        if _has_text(plan):
+            notes.append(f"On-screen text: {_describe_titles(plan)}.")
         confirmation.setInformativeText(
             "".join(f"{note}\n" for note in notes)
             + ("\n" if notes else "")
@@ -1811,6 +1880,25 @@ def _is_editable(plan: ProductionPlan) -> bool:
     return plan.status in {DirectorPlanStatus.DRAFT, DirectorPlanStatus.BLOCKED} and not any(
         shot.task_id for shot in plan.shots
     )
+
+
+def _has_text(plan: ProductionPlan) -> bool:
+    return bool(plan.titles) or plan.end_card is not None
+
+
+def _describe_titles(plan: ProductionPlan) -> str:
+    frame_rate = Fraction(plan.frame_rate_numerator, plan.frame_rate_denominator)
+    parts = [
+        f"“{title.text}” at {format_seconds(title.start_frame, frame_rate)}–"
+        f"{format_seconds(title.end_frame, frame_rate)} s"
+        for title in plan.titles
+    ]
+    if plan.end_card is not None:
+        parts.append(
+            f"end card “{plan.end_card.headline}” for the last "
+            f"{format_seconds(plan.end_card.duration_frames, frame_rate)} s"
+        )
+    return "; ".join(parts)
 
 
 def _format_time(frame: int, numerator: int, denominator: int) -> str:

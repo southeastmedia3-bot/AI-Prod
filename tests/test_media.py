@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -22,6 +23,22 @@ from ai_production_pipeline_studio.media import (
     normalize_video_clip,
     validate_media_tool,
 )
+
+
+def _fake_popen(monkeypatch, ffmpeg: Path, fake_process: type) -> None:
+    """Fake only this test's FFmpeg.
+
+    subprocess is shared by the whole process, so a background tool check from an
+    earlier UI test must still reach the real Popen instead of writing files.
+    """
+    real_popen = subprocess.Popen
+
+    def popen(command, *args, **kwargs):
+        if command[0] == str(ffmpeg):
+            return fake_process(command, **kwargs)
+        return real_popen(command, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
 
 
 def test_detect_media_tools_uses_explicit_paths() -> None:
@@ -86,7 +103,7 @@ def test_normalize_video_clip_pads_latent_frame_shortfall(tmp_path, monkeypatch)
             del timeout
             return "", ""
 
-    monkeypatch.setattr(media.subprocess, "Popen", FakeProcess)
+    _fake_popen(monkeypatch, ffmpeg, FakeProcess)
 
     metadata = normalize_video_clip(
         source,
@@ -190,7 +207,7 @@ def test_assemble_video_clips_builds_and_validates_exact_delivery(
             del timeout
             return "", ""
 
-    monkeypatch.setattr(media.subprocess, "Popen", FakeProcess)
+    _fake_popen(monkeypatch, ffmpeg, FakeProcess)
     monkeypatch.setattr(
         media.subprocess,
         "run",
@@ -281,7 +298,7 @@ def test_assemble_video_clips_mixes_and_validates_optional_soundtrack(
             del timeout
             return "", ""
 
-    monkeypatch.setattr(media.subprocess, "Popen", FakeProcess)
+    _fake_popen(monkeypatch, ffmpeg, FakeProcess)
     monkeypatch.setattr(
         media.subprocess,
         "run",

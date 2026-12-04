@@ -64,10 +64,10 @@ ComfyUI can produce storyboard stills or per-shot video clips when a compatible
 workflow is configured. Video clip frame counts and frame rates are checked
 with FFprobe. Wan2.2's temporal decoder can return up to three fewer frames
 than requested; the Studio pads only that bounded shortfall and verifies the
-exact target before assembly. Completed clips can be assembled into a silent
-H.264 MP4, with final frame count, dimensions, frame rate and decode validation.
-Audio mixing and creative finishing (titles, transitions, end-card overlays)
-are not implemented.
+exact target before assembly. Completed clips can be assembled into an H.264 MP4
+with optional timed titles, an end card and a soundtrack, with final frame count,
+dimensions, frame rate and decode validation. Transitions, voiceover, subtitles
+and logos are not implemented.
 See [AI Director implementation status](./docs/AI_DIRECTOR.md).
 
 ## Model and generation readiness

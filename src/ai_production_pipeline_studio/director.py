@@ -4,6 +4,8 @@ import math
 import re
 from enum import Enum
 from fractions import Fraction
+from itertools import pairwise
+from typing import Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -123,6 +125,36 @@ class SubtitleCue(BaseModel):
     text: str
 
 
+TitlePosition = Literal["bottom", "center", "top"]
+
+
+class TitleCue(BaseModel):
+    """On-screen text drawn over the footage during final assembly."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    start_frame: int = Field(ge=0)
+    end_frame: int = Field(gt=0)
+    text: str = Field(min_length=1, max_length=200)
+    position: TitlePosition = "bottom"
+
+    @model_validator(mode="after")
+    def frame_range_must_be_positive(self) -> TitleCue:
+        if self.end_frame <= self.start_frame:
+            raise ValueError("A title must end after it starts.")
+        return self
+
+
+class EndCard(BaseModel):
+    """Closing text over dimmed footage for the last frames of the timeline."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    headline: str = Field(min_length=1, max_length=120)
+    subline: str = Field(default="", max_length=200)
+    duration_frames: int = Field(gt=0)
+
+
 class SelectedModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -218,6 +250,8 @@ class ProductionPlan(BaseModel):
     voiceover_segments: list[VoiceoverSegment] = Field(default_factory=list)
     music_and_sfx: list[MusicAndSfxCue] = Field(default_factory=list)
     subtitles: list[SubtitleCue] = Field(default_factory=list)
+    titles: list[TitleCue] = Field(default_factory=list, max_length=50)
+    end_card: EndCard | None = None
     selected_models: list[SelectedModel] = Field(default_factory=list)
     workflow_requirements: list[WorkflowRequirement] = Field(default_factory=list)
     generation_jobs: list[GenerationJob] = Field(default_factory=list)
@@ -227,6 +261,26 @@ class ProductionPlan(BaseModel):
     estimated_cost: float | None = Field(default=None, ge=0)
     cost_confidence: str = "unknown"
     assumptions_and_unknowns: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_titles_and_end_card(self) -> ProductionPlan:
+        footage_end = self.target_total_frames
+        if self.end_card is not None:
+            if self.end_card.duration_frames > self.target_total_frames:
+                raise ValueError("The end card cannot be longer than the video.")
+            footage_end -= self.end_card.duration_frames
+        for title in self.titles:
+            if title.end_frame > self.target_total_frames:
+                raise ValueError(f"Title {title.text!r} ends after the video does.")
+            if title.end_frame > footage_end:
+                raise ValueError(f"Title {title.text!r} overlaps the end card.")
+        ordered = sorted(self.titles, key=lambda title: (title.position, title.start_frame))
+        for first, second in pairwise(ordered):
+            if first.position == second.position and second.start_frame < first.end_frame:
+                raise ValueError(
+                    f"Titles {first.text!r} and {second.text!r} share a position and a time."
+                )
+        return self
 
     @model_validator(mode="after")
     def validate_timeline_and_shots(self) -> ProductionPlan:
@@ -351,6 +405,52 @@ _TIMED_BEAT_PATTERN = re.compile(
     r"(?P<end>\d+(?:\.\d+)?)\s*(?:s|sec(?:onds?)?)\s*\)\s*\.?\s*$",
     re.IGNORECASE,
 )
+
+
+_TITLE_POSITION_PATTERN = re.compile(
+    r"^(?P<position>top|center|centre|bottom)\s*:\s*(?P<text>.+)$", re.IGNORECASE
+)
+
+
+def parse_title_lines(lines: str, frame_rate: Fraction) -> list[TitleCue]:
+    """Parse one title per line, such as "top: Meet Aero (0-3s)"."""
+    titles: list[TitleCue] = []
+    for raw_line in lines.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        match = _TIMED_BEAT_PATTERN.match(line)
+        if match is None:
+            raise ValueError(f"Title line {line!r} needs a time range at the end, such as (0-3s).")
+        text = match["description"].strip()
+        position = "bottom"
+        placed = _TITLE_POSITION_PATTERN.match(text)
+        if placed is not None:
+            position = placed["position"].lower().replace("centre", "center")
+            text = placed["text"].strip()
+        titles.append(
+            TitleCue(
+                text=text,
+                position=position,
+                start_frame=round(Fraction(match["start"]) * frame_rate),
+                end_frame=round(Fraction(match["end"]) * frame_rate),
+            )
+        )
+    return titles
+
+
+def format_seconds(frames: int, frame_rate: Fraction) -> str:
+    return f"{float(frames / frame_rate):.3f}".rstrip("0").rstrip(".")
+
+
+def format_title_lines(titles: list[TitleCue], frame_rate: Fraction) -> str:
+    """Write titles back in the form parse_title_lines accepts."""
+    return "\n".join(
+        ("" if title.position == "bottom" else f"{title.position}: ")
+        + f"{title.text} ({format_seconds(title.start_frame, frame_rate)}-"
+        + f"{format_seconds(title.end_frame, frame_rate)}s)"
+        for title in titles
+    )
 
 
 def _extract_timed_visual_beats(

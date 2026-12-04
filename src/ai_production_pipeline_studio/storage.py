@@ -10,8 +10,10 @@ from typing import Any
 
 from ai_production_pipeline_studio.director import (
     DirectorPlanStatus,
+    EndCard,
     ProductionPlan,
     ShotStatus,
+    TitleCue,
 )
 from ai_production_pipeline_studio.tasks import (
     VALID_TRANSITIONS,
@@ -363,9 +365,6 @@ class TaskStore:
                     "prompt_version": shot.prompt_version + (prompt != shot.prompt),
                 }
             )
-            final_videos = list(plan.previous_final_videos)
-            if plan.final_video_path is not None:
-                final_videos.append(plan.final_video_path)
             updated = plan.model_copy(
                 update={
                     "status": DirectorPlanStatus.QUEUED,
@@ -378,12 +377,7 @@ class TaskStore:
                         else job
                         for job in plan.generation_jobs
                     ],
-                    "assembly_task_id": None,
-                    "final_video_path": None,
-                    "previous_final_videos": final_videos,
-                    "validation_checks": [
-                        check for check in plan.validation_checks if check.name != "final_video"
-                    ],
+                    **_final_video_reset(plan),
                 }
             )
             connection.execute(
@@ -473,9 +467,6 @@ class TaskStore:
                     "prompt_version": shot.prompt_version + (prompt != shot.prompt),
                 }
             )
-            final_videos = list(plan.previous_final_videos)
-            if plan.final_video_path is not None:
-                final_videos.append(plan.final_video_path)
             updated = plan.model_copy(
                 update={
                     "status": DirectorPlanStatus.QUEUED,
@@ -488,12 +479,7 @@ class TaskStore:
                         else job
                         for job in plan.generation_jobs
                     ],
-                    "assembly_task_id": None,
-                    "final_video_path": None,
-                    "previous_final_videos": final_videos,
-                    "validation_checks": [
-                        check for check in plan.validation_checks if check.name != "final_video"
-                    ],
+                    **_final_video_reset(plan),
                 }
             )
             connection.execute(
@@ -503,6 +489,47 @@ class TaskStore:
                 """,
                 (task_id, now, f"Selected as the current take of {shot_id}."),
             )
+            connection.execute(
+                """
+                UPDATE director_plans SET status = ?, updated_at = ?, plan_json = ?
+                WHERE plan_id = ?
+                """,
+                (updated.status.value, now, updated.model_dump_json(), plan_id),
+            )
+        return updated
+
+    def set_director_titles(
+        self,
+        plan_id: str,
+        titles: list[TitleCue],
+        end_card: EndCard | None,
+    ) -> ProductionPlan:
+        """Save titles and the end card; a finished or failed assembly must be redone."""
+        finished = {TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED}
+        now = datetime.now(timezone.utc).isoformat()
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT plan_json FROM director_plans WHERE plan_id = ?", (plan_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Unknown director plan: {plan_id}")
+            plan = ProductionPlan.model_validate_json(row["plan_json"])
+            if plan.titles == titles and plan.end_card == end_card:
+                return plan
+            changes: dict[str, object] = {"titles": titles, "end_card": end_card}
+            if plan.assembly_task_id is not None:
+                found = connection.execute(
+                    "SELECT task_json FROM tasks WHERE task_id = ?", (plan.assembly_task_id,)
+                ).fetchone()
+                if found and ProductionTask.model_validate_json(found["task_json"]).status not in (
+                    finished
+                ):
+                    raise ValueError("Wait for final-video assembly to finish, or cancel it.")
+                changes.update(_final_video_reset(plan))
+                changes["status"] = DirectorPlanStatus.SHOTS_GENERATED
+            # model_copy skips validation, so check the timing rules explicitly.
+            updated = ProductionPlan.model_validate(plan.model_copy(update=changes).model_dump())
             connection.execute(
                 """
                 UPDATE director_plans SET status = ?, updated_at = ?, plan_json = ?
@@ -919,3 +946,18 @@ class TaskStore:
                 yield connection
         finally:
             connection.close()
+
+
+def _final_video_reset(plan: ProductionPlan) -> dict[str, object]:
+    """Plan changes that retire the current final video while keeping its file listed."""
+    final_videos = list(plan.previous_final_videos)
+    if plan.final_video_path is not None:
+        final_videos.append(plan.final_video_path)
+    return {
+        "assembly_task_id": None,
+        "final_video_path": None,
+        "previous_final_videos": final_videos,
+        "validation_checks": [
+            check for check in plan.validation_checks if check.name != "final_video"
+        ],
+    }
