@@ -892,12 +892,20 @@ class TaskStore:
             TaskStatus.VERIFYING,
             TaskStatus.RETRYING,
         }
+        statuses = sorted(status.value for status in interrupted)
+        placeholders = ",".join("?" * len(statuses))
+        with self._connect() as connection:
+            task_ids = [
+                row["task_id"]
+                for row in connection.execute(
+                    f"SELECT task_id FROM tasks WHERE status IN ({placeholders})",
+                    statuses,
+                )
+            ]
         recovered = 0
-        for task in self.list_tasks(limit=1000):
-            if task.status not in interrupted:
-                continue
+        for task_id in task_ids:
             self.transition(
-                task.task_id,
+                task_id,
                 TaskStatus.FAILED,
                 message="Interrupted by application restart; review logs before retrying.",
                 updates={

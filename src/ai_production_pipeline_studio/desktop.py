@@ -70,6 +70,7 @@ from ai_production_pipeline_studio.actions import (
 from ai_production_pipeline_studio.config import (
     AppSettings,
     load_settings,
+    protect_stored_api_key,
     save_settings,
     settings_path,
 )
@@ -206,6 +207,12 @@ class SettingsDialog(QDialog):
                 legacy_output = load_workflow_spec(legacy_workflow).output_type
             except (ComfyUIConnectionError, OSError, ValueError):
                 pass
+        # The output type whose field below is pre-filled with the legacy workflow.
+        self._legacy_shown_as = None
+        if legacy_output == "image" and settings.comfyui_image_workflow_file is None:
+            self._legacy_shown_as = "image"
+        elif legacy_output == "video" and settings.comfyui_video_workflow_file is None:
+            self._legacy_shown_as = "video"
         self.image_workflow_file = QLineEdit(
             str(settings.comfyui_image_workflow_file)
             if settings.comfyui_image_workflow_file
@@ -575,6 +582,17 @@ class SettingsDialog(QDialog):
 
     def updated_settings(self, settings: AppSettings) -> AppSettings:
         values = settings.model_dump()
+        workflows = {
+            "image": self.image_workflow_file.text().strip() or None,
+            "video": self.video_workflow_file.text().strip() or None,
+        }
+        # A legacy workflow stays where it is unless its pre-filled field was changed.
+        legacy = settings.comfyui_workflow_file
+        if legacy is not None and self._legacy_shown_as is not None:
+            if workflows[self._legacy_shown_as] == str(legacy):
+                workflows[self._legacy_shown_as] = None
+            else:
+                legacy = None
         values.update(
             {
                 "blender_executable": self.blender_path.text().strip() or None,
@@ -584,9 +602,9 @@ class SettingsDialog(QDialog):
                 "comfyui_base_url": self.comfy_url.text().strip(),
                 "comfyui_startup_executable": self.comfy_executable.text().strip() or None,
                 "comfyui_installation_dir": self.comfy_directory.text().strip() or None,
-                "comfyui_workflow_file": None,
-                "comfyui_image_workflow_file": self.image_workflow_file.text().strip() or None,
-                "comfyui_video_workflow_file": self.video_workflow_file.text().strip() or None,
+                "comfyui_workflow_file": legacy,
+                "comfyui_image_workflow_file": workflows["image"],
+                "comfyui_video_workflow_file": workflows["video"],
                 "comfyui_positive_prompt_node_id": self.positive_node.text().strip() or None,
                 "comfyui_positive_prompt_input": self.positive_input.text().strip() or None,
                 "comfyui_negative_prompt_node_id": self.negative_node.text().strip() or None,
@@ -2049,6 +2067,10 @@ def main() -> int:
             "AI Production Pipeline Studio is already open for this data directory.",
         )
         return 1
+    try:
+        protect_stored_api_key()
+    except (OSError, ValueError):
+        logger.exception("Could not encrypt the saved Qwen API key")
     window = StudioWindow(settings)
     window.show()
     window.showMaximized()

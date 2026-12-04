@@ -2,11 +2,17 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import logging
 import os
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from ai_production_pipeline_studio.secure_store import protect_text, unprotect_text
+
+logger = logging.getLogger(__name__)
+_PROTECTED = "dpapi:"
 
 
 def default_data_dir() -> Path:
@@ -195,16 +201,45 @@ def load_settings(path: Path | None = None) -> AppSettings:
         return AppSettings()
     with config_path.open("r", encoding="utf-8") as config_file:
         data = json.load(config_file)
+    if isinstance(data, dict) and str(data.get("qwen_api_key", "")).startswith(_PROTECTED):
+        try:
+            data["qwen_api_key"] = unprotect_text(data["qwen_api_key"].removeprefix(_PROTECTED))
+        except (OSError, ValueError) as exc:
+            # Typical after copying the file to another account or computer.
+            logger.warning("The saved Qwen API key cannot be decrypted; enter it again: %s", exc)
+            data["qwen_api_key"] = ""
     return AppSettings.model_validate(data)
 
 
 def save_settings(settings: AppSettings, path: Path | None = None) -> Path:
     config_path = path or settings_path()
     config_path.parent.mkdir(parents=True, exist_ok=True)
-    temporary_path = config_path.with_suffix(config_path.suffix + ".tmp")
-    temporary_path.write_text(
-        settings.model_dump_json(indent=2),
-        encoding="utf-8",
-    )
-    temporary_path.replace(config_path)
+    payload = settings.model_dump(mode="json")
+    payload["qwen_api_key"] = _protected(settings.qwen_api_key)
+    _write_json(config_path, payload)
     return config_path
+
+
+def protect_stored_api_key(path: Path | None = None) -> bool:
+    """Encrypt a key still saved as plain text, leaving every other setting as written."""
+    config_path = path or settings_path()
+    if os.name != "nt" or not config_path.exists():
+        return False
+    data = json.loads(config_path.read_text(encoding="utf-8"))
+    key = data.get("qwen_api_key") if isinstance(data, dict) else None
+    if not isinstance(key, str) or not key or key.startswith(_PROTECTED):
+        return False
+    data["qwen_api_key"] = _protected(key)
+    _write_json(config_path, data)
+    return True
+
+
+def _protected(key: str) -> str:
+    # DPAPI exists only on Windows; elsewhere the key is stored as entered.
+    return _PROTECTED + protect_text(key) if key and os.name == "nt" else key
+
+
+def _write_json(path: Path, payload: object) -> None:
+    temporary_path = path.with_suffix(path.suffix + ".tmp")
+    temporary_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    temporary_path.replace(path)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import ctypes
 import json
 import os
@@ -7,6 +8,16 @@ import secrets
 import tempfile
 from pathlib import Path
 from typing import ClassVar
+
+
+def protect_text(value: str) -> str:
+    """Encrypt text for the current Windows user and return it as base64."""
+    return base64.b64encode(_dpapi_transform(value.encode("utf-8"), protect=True)).decode("ascii")
+
+
+def unprotect_text(value: str) -> str:
+    """Reverse protect_text; raises OSError or ValueError for unreadable data."""
+    return _dpapi_transform(base64.b64decode(value, validate=True), protect=False).decode("utf-8")
 
 
 class CredentialStore:
