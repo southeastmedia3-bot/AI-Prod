@@ -52,23 +52,28 @@ afterwards without rendering shots again (see `AI_DIRECTOR.md`). Tests are in
 were also assembled from a copy of the earlier draft run's clips. Voiceover has
 only been tried with test tones. None of it has been clicked through by hand.
 
+## Preparation for the next real run (2026-12-04)
+
+- Shots can start from a photo or from the previous shot's last frame (see
+  `AI_DIRECTOR.md`). Tests are in `tests/test_start_pictures.py`. The upload route
+  was checked against the installed ComfyUI source; no render has used it.
+- Saving "Configure paths" no longer moves an untouched legacy workflow, recovery
+  covers every interrupted task and the saved Qwen API key is encrypted
+  (`tests/test_pre_run_fixes.py`).
+
 ## Open, in suggested order
 
 1. Live check of the shot review loop, then a 30 s ad made only with the app.
 2. Generated speech, if wanted; sound effects.
-3. Continuity between split shots (for example, start from the previous last frame).
+3. Judge start photos and continuation on real renders.
 4. Picture checks do not detect blur, murky pictures or wrong subject matter.
 5. The Director panel still scrolls on a 1920x1080 screen.
-6. Saving "Configure paths" moves a legacy workflow setting to the video or image
-   field without saying so.
-7. Graph: blur and grade are far too slow for full-size images; grade can crash with
+6. Graph: blur and grade are far too slow for full-size images; grade can crash with
    negative brightness plus gamma; Write Video exports a single frame and overwrites.
-8. Recovery skips tasks older than the newest 1000.
-9. Qwen API key is stored in plain text.
-10. Older lint findings, formatting, partly stale or corrupted files in `docs/`,
-    `pytest` and `setuptools` advisories.
-11. Qwen-Image diffusion model and text encoder are not installed.
-12. The campaign script is located relative to the source tree, which blocks packaging.
+7. Older lint findings, formatting, partly stale or corrupted files in `docs/`,
+   `pytest` and `setuptools` advisories.
+8. Qwen-Image diffusion model and text encoder are not installed.
+9. The campaign script is located relative to the source tree, which blocks packaging.
 
 ## Generation quality evidence (RTX 3090, Wan2.2 TI2V 5B, 5-second shots)
 

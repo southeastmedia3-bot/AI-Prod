@@ -115,6 +115,9 @@ class ProductionTask(BaseModel):
     workflow_file: Path | None = None
     render_profile: str | None = Field(default=None, max_length=200)
     seed: int | None = Field(default=None, ge=0)
+    # The first frame of an image-guided clip: a photo, or the end of another take.
+    start_image_path: Path | None = None
+    start_from_task_id: str | None = None
     quality_warnings: list[str] = Field(default_factory=list)
     director_plan_id: str | None = None
     status: TaskStatus = TaskStatus.PENDING

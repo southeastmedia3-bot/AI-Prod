@@ -8,7 +8,7 @@ from pathlib import Path
 
 from pydantic import ValidationError
 from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QUrl, Signal
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtGui import QDesktopServices, QImageReader
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -52,6 +52,7 @@ from ai_production_pipeline_studio.media import probe_media_file, validate_media
 from ai_production_pipeline_studio.model_routing import (
     WorkflowChoice,
     WorkflowOutput,
+    start_image_workflow,
     uses_legacy_workflow_route,
     workflow_choices,
     workflow_for_output,
@@ -128,6 +129,7 @@ class DirectorPanel(QWidget):
         self._workflow_configured = False
         self._pending_preflight: tuple[str, str, Path | None] | None = None
         self._opened_takes: set[str] = set()
+        self._pending_start_workflow: Path | None = None
         self._take_shot_key: tuple[str, str, str] | None = None
         self.action_registry = action_registry
         self._thread_pool = QThreadPool.globalInstance()
@@ -360,13 +362,40 @@ class DirectorPanel(QWidget):
             preconditions=("An earlier completed take of the selected shot is chosen.",),
         )
         self.use_take_button.setEnabled(False)
+        self.start_picker = QComboBox()
+        for label, mode in (
+            ("Text only", "none"),
+            ("A photo", "photo"),
+            ("Previous shot's last frame", "previous"),
+        ):
+            self.start_picker.addItem(label, mode)
+        self.start_picker.setToolTip(
+            "What the video clip of this shot begins with. A picture becomes its first frame; "
+            "it is not just a style reference."
+        )
+        self.start_picker.setEnabled(False)
+        self.photo_button = QPushButton("Choose photo…")
+        self._wire_button(
+            self.photo_button,
+            "director.choose_start_photo",
+            "Choose the photo a shot starts from",
+            self._choose_start_photo,
+            "tests/test_start_pictures.py::test_a_photo_is_chosen_per_shot_and_queued_with_a_guided_workflow",
+            "Saves a picture as the first frame of the selected shot's next take.",
+            preconditions=("A video shot is selected.",),
+        )
+        self.photo_button.setEnabled(False)
         take_row = QHBoxLayout()
         take_row.addWidget(QLabel("Takes"))
         take_row.addWidget(self.take_picker, 1)
         take_row.addWidget(self.use_take_button)
+        take_row.addWidget(QLabel("Starts from"))
+        take_row.addWidget(self.start_picker)
+        take_row.addWidget(self.photo_button)
         if action_registry is None:
             self.take_picker.currentIndexChanged.connect(self._update_take_buttons)
             self.render_quality.currentIndexChanged.connect(self._change_quality)
+            self.start_picker.currentIndexChanged.connect(self._change_start)
         else:
             for action_id, widget, title, handler, result in (
                 (
@@ -382,6 +411,13 @@ class DirectorPanel(QWidget):
                     "Select render quality",
                     self._record_quality,
                     "Selects the workflow used for the next approval or regeneration.",
+                ),
+                (
+                    "director.input.shot_start",
+                    self.start_picker,
+                    "Choose what a shot starts from",
+                    self._record_start,
+                    "Saves the first-frame choice for the selected shot's next take.",
                 ),
             ):
                 register_input(
@@ -618,6 +654,134 @@ class DirectorPanel(QWidget):
     def _change_quality(self, _index: int = -1) -> None:
         self._preflight_block = None
         self.refresh_current_plan()  # Also restores button states for a queued plan.
+
+    def _record_start(self) -> str:
+        self._change_start()
+        return self.start_picker.currentText()
+
+    def _selected_shot(self) -> tuple[ProductionPlan, ShotPlan] | None:
+        if self.current_plan_id is None or self._selected_shot_id is None:
+            return None
+        plan = self.store.get_director_plan(self.current_plan_id)
+        if plan is None:
+            return None
+        shot = next((s for s in plan.shots if s.shot_id == self._selected_shot_id), None)
+        return None if shot is None else (plan, shot)
+
+    def _makes_video(self, plan: ProductionPlan) -> bool:
+        if any(shot.task_id for shot in plan.shots):
+            return all(job.task == "video_clip" for job in plan.generation_jobs)
+        return self._selected_output_type() == "video"
+
+    def _show_start(self) -> None:
+        selected = self._selected_shot()
+        self.start_picker.blockSignals(True)
+        if selected is None:
+            self.start_picker.setCurrentIndex(0)
+            enabled, photo = False, None
+        else:
+            plan, shot = selected
+            self.start_picker.setCurrentIndex(self.start_picker.findData(shot.start_image))
+            enabled = self._makes_video(plan)
+            photo = shot.start_image_path if shot.start_image == "photo" else None
+        self.start_picker.blockSignals(False)
+        self.start_picker.setEnabled(enabled)
+        self.photo_button.setEnabled(enabled)
+        name = Path(photo).name if photo else ""
+        self.photo_button.setText(
+            f"Photo: {name[:24]}{'…' if len(name) > 24 else ''}" if name else "Choose photo…"
+        )
+        self.photo_button.setToolTip(photo or "")
+
+    def _ask_photo(self) -> str | None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Choose the starting photo", filter="Images (*.png *.jpg *.jpeg *.webp *.bmp)"
+        )
+        if not path:
+            return None
+        if not QImageReader(path).canRead():
+            QMessageBox.warning(self, "Not a readable image", path)
+            return None
+        return str(Path(path).resolve())
+
+    def _save_start(self, plan: ProductionPlan, shot: ShotPlan, mode: str, path: str | None) -> None:
+        try:
+            self.store.set_director_shot_start(plan.plan_id, shot.shot_id, mode, path)
+        except (sqlite3.Error, KeyError, ValueError) as exc:
+            QMessageBox.warning(self, "Could not save the starting picture", str(exc))
+        self._display_plan(plan.plan_id)
+        self._show_start()
+
+    def _choose_start_photo(self) -> None:
+        selected = self._selected_shot()
+        path = self._ask_photo() if selected else None
+        if selected and path:
+            self._save_start(*selected, "photo", path)
+
+    def _change_start(self, _index: int = -1) -> None:
+        selected = self._selected_shot()
+        if selected is None:
+            return
+        plan, shot = selected
+        mode = self.start_picker.currentData()
+        if mode == shot.start_image:
+            return
+        path = shot.start_image_path
+        if mode == "photo" and not (path and Path(path).is_file()):
+            path = self._ask_photo()
+            if path is None:
+                self._show_start()
+                return
+        if mode == "previous" and shot.order == 1:
+            QMessageBox.warning(
+                self,
+                "No previous shot",
+                "The first shot has no previous shot to continue from.",
+            )
+            self._show_start()
+            return
+        self._save_start(plan, shot, mode, path)
+
+    @staticmethod
+    def _check_start_photos(plan: ProductionPlan) -> None:
+        for shot in plan.shots:
+            if shot.start_image == "photo" and not Path(shot.start_image_path or "").is_file():
+                raise ValueError(
+                    f"The starting photo of shot {shot.order} no longer exists: "
+                    f"{shot.start_image_path}"
+                )
+
+    def _start_workflow_for(
+        self, plan: ProductionPlan, output_type: WorkflowOutput, base: Path
+    ) -> Path | None:
+        """The picture-starting workflow this plan needs, or None if every shot is text only."""
+        if output_type != "video" or all(shot.start_image == "none" for shot in plan.shots):
+            return None
+        self._check_start_photos(plan)
+        return start_image_workflow(base)
+
+    def pending_start_workflow(self) -> Path | None:
+        """The second workflow the requested preflight must also check, if any."""
+        return self._pending_start_workflow
+
+    def _previous_take(self, plan: ProductionPlan, shot: ShotPlan) -> ProductionTask:
+        previous = next(item for item in plan.shots if item.order == shot.order - 1)
+        task = self.store.get_task(previous.task_id) if previous.task_id else None
+        if task is None or task.status in {TaskStatus.FAILED, TaskStatus.CANCELLED}:
+            raise ValueError(
+                f"Render shot {previous.order} successfully before continuing from it."
+            )
+        return task
+
+    def _shot_checks(self, plan: ProductionPlan, shot: ShotPlan) -> list[str]:
+        """Reasons a person should look again at this shot's current take."""
+        checks = list(shot.quality_warnings)
+        task = self.store.get_task(shot.task_id) if shot.task_id else None
+        if task is not None and task.start_from_task_id is not None:
+            previous = next((s for s in plan.shots if s.order == shot.order - 1), None)
+            if previous is not None and previous.task_id != task.start_from_task_id:
+                checks.append("previous shot changed since this take")
+        return checks
 
     def _choices(self, output_type: WorkflowOutput) -> list[WorkflowChoice]:
         try:
@@ -894,6 +1058,7 @@ class DirectorPanel(QWidget):
             self.save_prompt_button.setEnabled(False)
             self.regenerate_button.setEnabled(False)
             self._clear_takes()
+            self._show_start()
             self.soundtrack_path.clear()
             self.select_soundtrack_button.setEnabled(False)
             self.clear_soundtrack_button.setEnabled(False)
@@ -924,7 +1089,7 @@ class DirectorPanel(QWidget):
                 f"{shot.start_frame}–{shot.end_frame - 1}",
                 f"{shot.duration_frames} frames ({start}–{end})",
                 shot.prompt.splitlines()[0],
-                self._shot_state_text(shot),
+                self._shot_state_text(plan, shot),
             )
             for column, value in enumerate(values):
                 item = QTableWidgetItem(value)
@@ -1026,6 +1191,7 @@ class DirectorPanel(QWidget):
             self.negative_prompt_editor.setCursorPosition(0)
             self._loaded_prompt = loaded
         self._populate_takes(plan, shot)
+        self._show_start()
         blocker = self._regeneration_blocker(plan, shot)
         self.regenerate_button.setEnabled(blocker is None)
         self.regenerate_button.setToolTip(
@@ -1038,14 +1204,17 @@ class DirectorPanel(QWidget):
         tasks = [task for task in map(self.store.get_task, ids) if task is not None]
         return sorted(tasks, key=lambda task: task.created_at)
 
-    def _shot_state_text(self, shot: ShotPlan) -> str:
+    def _shot_state_text(self, plan: ProductionPlan, shot: ShotPlan) -> str:
         text = shot.status.value
         if shot.previous_task_ids:
             ids = [task.task_id for task in self._takes(shot)]
             if shot.task_id in ids:
                 text += f" (take {ids.index(shot.task_id) + 1} of {len(ids)})"
-        if shot.quality_warnings:
-            text += f" — check: {', '.join(shot.quality_warnings)}"
+        if shot.start_image != "none":
+            text += " · from photo" if shot.start_image == "photo" else " · continues"
+        checks = self._shot_checks(plan, shot)
+        if checks:
+            text += f" — check: {', '.join(checks)}"
         return text
 
     def _clear_takes(self) -> None:
@@ -1179,6 +1348,19 @@ class DirectorPanel(QWidget):
                 raise ValueError(
                     f"Selected workflow produces {spec.output_type}, not {output_type} output."
                 )
+            start_photo, continues_from, start_note = None, None, ""
+            if output_type == "video" and shot.start_image != "none":
+                workflow = pinned = start_image_workflow(workflow)
+                spec = load_workflow_spec(workflow)
+                label = describe_render_settings(spec)
+                if shot.start_image == "photo":
+                    start_photo = Path(shot.start_image_path or "")
+                    if not start_photo.is_file():
+                        raise ValueError(f"The starting photo no longer exists: {start_photo}")
+                    start_note = f"Starts from the photo {start_photo.name}.\n"
+                else:
+                    continues_from = self._previous_take(plan, shot).task_id
+                    start_note = "Starts from the previous shot's last frame.\n"
             if negative and spec.negative_prompt is None:
                 raise ValueError("The selected workflow has no negative-prompt input.")
         except (ComfyUIConnectionError, OSError, sqlite3.Error, KeyError, ValueError) as exc:
@@ -1188,7 +1370,8 @@ class DirectorPanel(QWidget):
             self,
             "Regenerate shot",
             f"Render a new take of '{shot.title}' using:\n{workflow}\n"
-            f"Render settings: {label or describe_render_settings(spec)}\n\n"
+            f"Render settings: {label or describe_render_settings(spec)}\n"
+            f"{start_note}\n"
             "Earlier takes and final videos stay on disk. The final video must be "
             "assembled again afterwards. Continue?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
@@ -1204,6 +1387,8 @@ class DirectorPanel(QWidget):
             negative or None,
             pinned,
             label or describe_render_settings(spec),
+            start_photo=start_photo,
+            continues_from=continues_from,
         )
         try:
             self.store.regenerate_director_shot(plan.plan_id, shot_id, task)
@@ -1384,9 +1569,14 @@ class DirectorPanel(QWidget):
                 raise ValueError(
                     f"Selected workflow produces {spec.output_type}, not {output_type} output."
                 )
+            current = self.store.get_director_plan(self.current_plan_id)
+            start_workflow = (
+                self._start_workflow_for(current, output_type, workflow) if current else None
+            )
         except (ComfyUIConnectionError, OSError, ValueError) as exc:
             QMessageBox.warning(self, "ComfyUI shot workflow is blocked", str(exc))
             return
+        self._pending_start_workflow = start_workflow
         self._preflight_block = None
         self.approve_button.setEnabled(False)
         output_name = "video clips" if spec.output_type == "video" else "storyboard images"
@@ -1427,6 +1617,12 @@ class DirectorPanel(QWidget):
                 raise ValueError(
                     f"Selected workflow produces {spec.output_type}, not {output_type} output."
                 )
+            start_workflow = self._start_workflow_for(plan, output_type, workflow)
+            start_label = (
+                describe_render_settings(load_workflow_spec(start_workflow))
+                if start_workflow
+                else ""
+            )
         except (ComfyUIConnectionError, OSError, ValueError) as exc:
             self.refresh_dependency_status()
             QMessageBox.warning(self, "ComfyUI shot workflow is blocked", str(exc))
@@ -1469,7 +1665,8 @@ class DirectorPanel(QWidget):
             f"Queue {len(plan.shots)} local ComfyUI {output_type}-generation jobs using:\n"
             f"{workflow}\n\n"
             f"Render settings: {label or describe_render_settings(spec)}\n\n"
-            f"ComfyUI preflight: {detail}\n\n"
+            + (_describe_starts(plan, start_workflow, start_label) if start_workflow else "")
+            + f"ComfyUI preflight: {detail}\n\n"
             + (
                 "This queues one video clip per planned shot and verifies its frame count "
                 "and frame rate. Continue?"
@@ -1484,16 +1681,28 @@ class DirectorPanel(QWidget):
 
         tasks: list[ProductionTask] = []
         shot_task_ids: dict[str, str] = {}
-        for shot in plan.shots:
+        profiles: dict[str, str] = {}
+        for shot in sorted(plan.shots, key=lambda item: item.order):
             negative = shot.negative_prompt or None
+            guided = start_workflow is not None and shot.start_image != "none"
+            profiles[shot.shot_id] = start_label if guided else label or describe_render_settings(spec)
             task = _shot_task(
                 plan,
                 shot,
                 output_type,
                 shot.prompt,
-                negative if spec.negative_prompt is not None else None,
-                pinned,
-                label or describe_render_settings(spec),
+                negative if guided or spec.negative_prompt is not None else None,
+                start_workflow if guided else pinned,
+                profiles[shot.shot_id],
+                start_photo=(
+                    Path(shot.start_image_path)
+                    if guided and shot.start_image == "photo" and shot.start_image_path
+                    else None
+                ),
+                # Tasks are built in shot order, so the last one is the previous shot.
+                continues_from=(
+                    tasks[-1].task_id if guided and shot.start_image == "previous" else None
+                ),
             )
             tasks.append(task)
             shot_task_ids[shot.shot_id] = task.task_id
@@ -1503,7 +1712,7 @@ class DirectorPanel(QWidget):
                 update={
                     "status": ShotStatus.QUEUED,
                     "task_id": shot_task_ids[shot.shot_id],
-                    "render_profile": label or describe_render_settings(spec),
+                    "render_profile": profiles[shot.shot_id],
                 }
             )
             for shot in plan.shots
@@ -1774,9 +1983,9 @@ class DirectorPanel(QWidget):
             "Open each shot from the shot table and confirm the images/clips are acceptable."
         )
         notes = [
-            f"Check {shot.title}: {', '.join(shot.quality_warnings)}."
+            f"Check {shot.title}: {', '.join(checks)}."
             for shot in plan.shots
-            if shot.quality_warnings
+            if (checks := self._shot_checks(plan, shot))
         ]
         unopened = [
             str(shot.order) for shot in plan.shots if shot.task_id not in self._opened_takes
@@ -1873,6 +2082,9 @@ def _shot_task(
     negative_prompt: str | None,
     workflow_file: Path | None = None,
     render_profile: str | None = None,
+    *,
+    start_photo: Path | None = None,
+    continues_from: str | None = None,
 ) -> ProductionTask:
     """Build the generation task for one take of one shot."""
     is_video = output_type == "video"
@@ -1891,6 +2103,9 @@ def _shot_task(
         expected_frame_rate_denominator=plan.frame_rate_denominator if is_video else None,
         workflow_file=workflow_file,
         render_profile=render_profile,
+        start_image_path=start_photo,
+        start_from_task_id=continues_from,
+        dependencies=[continues_from] if continues_from else [],
     )
 
 
@@ -1899,6 +2114,20 @@ def _is_editable(plan: ProductionPlan) -> bool:
     return plan.status in {DirectorPlanStatus.DRAFT, DirectorPlanStatus.BLOCKED} and not any(
         shot.task_id for shot in plan.shots
     )
+
+
+def _describe_starts(plan: ProductionPlan, workflow: Path, label: str) -> str:
+    photos = [str(shot.order) for shot in plan.shots if shot.start_image == "photo"]
+    continued = [str(shot.order) for shot in plan.shots if shot.start_image == "previous"]
+    lines = []
+    if photos:
+        lines.append(f"Starting from a photo: shot {', '.join(photos)}.")
+    if continued:
+        lines.append(
+            f"Continuing from the previous shot: shot {', '.join(continued)}. "
+            "Each waits for the shot before it."
+        )
+    return "\n".join([*lines, f"Those use:\n{workflow}\n{label}"]) + "\n\n"
 
 
 def _has_finishing(plan: ProductionPlan) -> bool:

@@ -90,11 +90,18 @@ class ShotPlan(BaseModel):
     previous_task_ids: list[str] = Field(default_factory=list)
     render_profile: str | None = None
     quality_warnings: list[str] = Field(default_factory=list)
+    # What the video clip begins with: nothing, a photo, or the previous shot's end.
+    start_image: Literal["none", "photo", "previous"] = "none"
+    start_image_path: str | None = Field(default=None, max_length=2000)
 
     @model_validator(mode="after")
     def frame_range_matches_duration(self) -> ShotPlan:
         if self.end_frame - self.start_frame != self.duration_frames:
             raise ValueError("Shot frame range must equal duration_frames.")
+        if self.start_image == "photo" and not self.start_image_path:
+            raise ValueError("Choose the photo this shot starts from.")
+        if self.start_image == "previous" and self.order == 1:
+            raise ValueError("The first shot has no previous shot to continue from.")
         return self
 
 

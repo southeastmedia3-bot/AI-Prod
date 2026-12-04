@@ -306,6 +306,24 @@ def extract_video_frame(
     return destination
 
 
+def extract_last_frame(
+    media_path: str | Path,
+    *,
+    output_path: str | Path,
+    ffmpeg_executable: str | Path | None = None,
+    ffprobe_executable: str | Path | None = None,
+) -> Path:
+    frames = probe_media_file(media_path, ffprobe_executable=ffprobe_executable)["frame_count"]
+    if not isinstance(frames, int) or frames < 1:
+        raise ValueError(f"Could not count the frames of {media_path}.")
+    return extract_video_frame(
+        media_path,
+        output_path=output_path,
+        frame_index=frames - 1,
+        ffmpeg_executable=ffmpeg_executable,
+    )
+
+
 def generate_video_thumbnail(
     media_path: str | Path,
     *,

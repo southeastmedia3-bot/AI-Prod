@@ -402,6 +402,10 @@ class TaskStore:
                 """,
                 (task.task_id, now, f"Regenerating {shot_id} of Director plan {plan_id}."),
             )
+            connection.executemany(
+                "INSERT INTO task_dependencies (task_id, dependency_id) VALUES (?, ?)",
+                [(task.task_id, dependency_id) for dependency_id in task.dependencies],
+            )
             connection.execute(
                 """
                 UPDATE director_plans SET status = ?, updated_at = ?, plan_json = ?
@@ -464,6 +468,18 @@ class TaskStore:
                     "seed": take.seed,
                     "render_profile": take.render_profile,
                     "quality_warnings": list(take.quality_warnings),
+                    "start_image": (
+                        "previous"
+                        if take.start_from_task_id
+                        else "photo"
+                        if take.start_image_path
+                        else "none"
+                    ),
+                    "start_image_path": (
+                        str(take.start_image_path)
+                        if take.start_image_path
+                        else shot.start_image_path
+                    ),
                     "prompt": prompt,
                     "negative_prompt": take.negative_prompt or "",
                     "prompt_version": shot.prompt_version + (prompt != shot.prompt),
@@ -559,6 +575,43 @@ class TaskStore:
                 WHERE plan_id = ?
                 """,
                 (updated.status.value, now, updated.model_dump_json(), plan_id),
+            )
+        return updated
+
+    def set_director_shot_start(
+        self,
+        plan_id: str,
+        shot_id: str,
+        start_image: str,
+        start_image_path: str | None,
+    ) -> ProductionPlan:
+        """Choose what a shot's next take begins with. Existing takes are not changed."""
+        now = datetime.now(timezone.utc).isoformat()
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT plan_json FROM director_plans WHERE plan_id = ?", (plan_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Unknown director plan: {plan_id}")
+            plan = ProductionPlan.model_validate_json(row["plan_json"])
+            if all(shot.shot_id != shot_id for shot in plan.shots):
+                raise KeyError(f"Unknown director shot: {shot_id}")
+            shots = [
+                shot.model_copy(
+                    update={"start_image": start_image, "start_image_path": start_image_path}
+                )
+                if shot.shot_id == shot_id
+                else shot
+                for shot in plan.shots
+            ]
+            # model_copy skips validation, so check the choice explicitly.
+            updated = ProductionPlan.model_validate(
+                plan.model_copy(update={"shots": shots}).model_dump()
+            )
+            connection.execute(
+                "UPDATE director_plans SET updated_at = ?, plan_json = ? WHERE plan_id = ?",
+                (now, updated.model_dump_json(), plan_id),
             )
         return updated
 

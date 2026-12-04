@@ -27,11 +27,13 @@ from ai_production_pipeline_studio.integrations.comfyui import (
     ComfyJobUpdate,
     ComfyUIClient,
     ComfyUIConnectionError,
+    ComfyWorkflowSpec,
     PromptInputBinding,
     load_workflow_spec,
 )
 from ai_production_pipeline_studio.media import (
     assemble_video_clips,
+    extract_last_frame,
     find_media_executable,
     inspect_clip_picture,
     normalize_video_clip,
@@ -685,6 +687,47 @@ class TaskEngine:
             },
         )
 
+    def _upload_start_image(
+        self,
+        client: ComfyUIClient,
+        task: ProductionTask,
+        spec: ComfyWorkflowSpec,
+    ) -> str | None:
+        """Send the picture a clip begins with to ComfyUI, if the task has one."""
+        if task.start_image_path is None and task.start_from_task_id is None:
+            return None
+        if spec.image_input is None:
+            raise RuntimeError(
+                "This task starts from a picture, but its workflow has no start-image input."
+            )
+        if task.start_from_task_id is not None:
+            source = self.store.get_task(task.start_from_task_id)
+            if source is None or source.status is not TaskStatus.COMPLETED:
+                raise RuntimeError("The take this shot continues from is not completed.")
+            clips = [
+                path
+                for path in source.output_artifacts
+                if probe_media_file(path, ffprobe_executable=self.settings.ffprobe_executable)[
+                    "has_video"
+                ]
+            ]
+            if len(clips) != 1:
+                raise RuntimeError("The take this shot continues from has no single video clip.")
+            picture = extract_last_frame(
+                clips[0],
+                output_path=self.settings.data_dir / "start_frames" / f"{task.task_id}.png",
+                ffmpeg_executable=self.settings.ffmpeg_executable,
+                ffprobe_executable=self.settings.ffprobe_executable,
+            )
+        else:
+            picture = task.start_image_path
+            if not picture.is_file():
+                raise FileNotFoundError(f"Start photo not found: {picture}")
+        suffix = picture.suffix.lower()
+        if suffix not in {".png", ".jpg", ".jpeg", ".webp", ".bmp"}:
+            suffix = ".png"
+        return client.upload_image(picture, f"studio_start_{task.task_id}{suffix}")
+
     def _execute_comfyui(self, task: ProductionTask, cancellation: threading.Event) -> None:
         self._update(task.task_id, "Checking ComfyUI API and loading workflow", 2)
         client = ComfyUIClient(
@@ -805,8 +848,11 @@ class TaskEngine:
             message="Submitting workflow to ComfyUI",
             updates={"progress": 10, "current_step": "Submitting ComfyUI workflow"},
         )
+        image_name = self._upload_start_image(client, task, workflow_spec)
         prompt_id = client.submit_workflow(
             workflow_spec.workflow,
+            image_name=image_name,
+            image_binding=workflow_spec.image_input if image_name is not None else None,
             positive_prompt=positive,
             negative_prompt=negative,
             positive_binding=workflow_spec.positive_prompt,

@@ -59,6 +59,35 @@ def workflow_choices(
     return choices
 
 
+def start_image_workflow(base: Path) -> Path:
+    """Return the version of a workflow that can begin a clip from a picture.
+
+    That is the workflow itself if it takes a picture, otherwise a file in the same
+    folder with the same quality and a profile family that differs only in its suffix.
+    """
+    spec = load_workflow_spec(base)
+    if spec.image_input is not None:
+        return base
+    if spec.profile_family is not None:
+        stem = spec.profile_family.rsplit("-", 1)[0]
+        for sibling in sorted(base.parent.glob("*.json")):
+            try:
+                other = load_workflow_spec(sibling)
+            except (ComfyUIConnectionError, OSError, ValueError):
+                continue
+            if (
+                other.image_input is not None
+                and other.output_type == spec.output_type
+                and other.profile_quality == spec.profile_quality
+                and (other.profile_family or "").rsplit("-", 1)[0] == stem
+            ):
+                return sibling
+    raise ValueError(
+        f"No matching workflow that starts from a picture was found beside {base.name}. "
+        "Set the shot to 'Text only' or add an image-guided workflow with the same profile."
+    )
+
+
 def workflow_for_output(
     settings: AppSettings,
     output_type: WorkflowOutput,

@@ -143,6 +143,33 @@ listed in the plan; assemble again to make the new one. Text uses Segoe UI Bold 
 Arial Bold from the Windows Fonts folder, so scripts those fonts lack will not
 display. Custom fonts and colours are not supported.
 
+## Starting a shot from a picture
+
+**Starts from** sets what the selected video shot begins with:
+
+- **Text only** (default).
+- **A photo:** the picture becomes the first frame of the clip. It is not a loose
+  style reference, so use a photo that works as an opening frame. It is resized and
+  centre-cropped to the workflow's resolution.
+- **Previous shot's last frame:** the clip continues from the end of the shot before
+  it. These shots render one after another.
+
+Choose this before approval, or change it and then regenerate the shot. Shots that
+start from a picture use the image-guided workflow found beside the selected one
+(same quality, profile family differing only in its suffix). A workflow declares
+where the picture goes:
+
+```json
+"image_input": {"node_id": "59", "input": "image"}
+```
+
+The Studio uploads the picture to ComfyUI's input folder when the job is submitted.
+If the previous shot is regenerated or its take is switched, the following shot is
+marked **previous shot changed since this take**; regenerate it to join them again.
+If a shot fails, shots waiting for it fail too and need **Retry selected** after it.
+Neither option has been judged on real renders yet. Long chains of continued shots
+may drift in colour or sharpness.
+
 ## When ComfyUI is unavailable
 
 A task that finds ComfyUI offline waits and resumes by itself when the API answers

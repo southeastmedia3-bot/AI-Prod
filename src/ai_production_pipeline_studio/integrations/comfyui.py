@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
@@ -63,6 +64,8 @@ class ComfyWorkflowSpec:
     generation_frame_rate: float | None = None
     profile_family: str | None = None
     profile_quality: str | None = None
+    # Where the file name of a start picture goes, for image-guided workflows.
+    image_input: PromptInputBinding | None = None
 
 
 @dataclass(frozen=True)
@@ -150,6 +153,8 @@ def load_workflow_spec(path: Path) -> ComfyWorkflowSpec:
                 category="invalid_workflow",
             )
     profile_family, profile_quality = _parse_profile(payload.get("profile"))
+    image_raw = payload.get("image_input")
+    image_input = _parse_prompt_binding(image_raw, "start image") if image_raw is not None else None
     spec = ComfyWorkflowSpec(
         payload["workflow"],
         positive,
@@ -161,6 +166,7 @@ def load_workflow_spec(path: Path) -> ComfyWorkflowSpec:
         float(generation_frame_rate) if generation_frame_rate is not None else None,
         profile_family,
         profile_quality,
+        image_input,
     )
     nodes = _validate_api_workflow(spec.workflow)
     _validate_binding_in_workflow(nodes, positive, "positive")
@@ -168,6 +174,8 @@ def load_workflow_spec(path: Path) -> ComfyWorkflowSpec:
         _validate_binding_in_workflow(nodes, negative, "negative")
     if seed_input is not None:
         _validate_integer_binding_in_workflow(nodes, seed_input, "seed")
+    if image_input is not None:
+        _validate_binding_in_workflow(nodes, image_input, "start image")
     if frame_count_input is not None:
         _validate_integer_binding_in_workflow(nodes, frame_count_input, "video frame-count")
     if frame_rate_input is not None:
@@ -318,6 +326,8 @@ class ComfyUIClient:
         frame_count_binding: PromptInputBinding | None = None,
         frame_rate: float | None = None,
         frame_rate_binding: PromptInputBinding | None = None,
+        image_name: str | None = None,
+        image_binding: PromptInputBinding | None = None,
     ) -> str:
         submitted_workflow = copy.deepcopy(_validate_api_workflow(workflow))
         if (positive_prompt is None) != (positive_binding is None):
@@ -369,6 +379,13 @@ class ComfyUIClient:
                 "Video frame rate must be a positive finite number.",
                 category="invalid_workflow",
             )
+        if (image_name is None) != (image_binding is None):
+            raise ComfyUIConnectionError(
+                "A start picture and its explicit workflow mapping must be provided together.",
+                category="invalid_workflow",
+            )
+        if image_binding is not None and image_name is not None:
+            _set_prompt_input(submitted_workflow, image_binding, image_name, "start image")
         if positive_binding is not None and positive_prompt is not None:
             _set_prompt_input(submitted_workflow, positive_binding, positive_prompt, "positive")
         if negative_binding is not None and negative_prompt is not None:
@@ -434,6 +451,54 @@ class ComfyUIClient:
                 category="workflow_rejected",
             )
         return prompt_id
+
+    def upload_image(self, path: Path, name: str) -> str:
+        """Copy a picture into ComfyUI's input folder and return the name a workflow uses."""
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", name):
+            raise ValueError(f"Unsafe upload file name: {name!r}")
+        boundary = f"----studio{uuid.uuid4().hex}"
+        head = "".join(
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{field}"\r\n\r\n{value}\r\n'
+            for field, value in (("type", "input"), ("overwrite", "true"))
+        )
+        head += (
+            f'--{boundary}\r\nContent-Disposition: form-data; name="image"; filename="{name}"\r\n'
+            "Content-Type: application/octet-stream\r\n\r\n"
+        )
+        body = head.encode("utf-8") + path.read_bytes() + f"\r\n--{boundary}--\r\n".encode()
+        request = Request(
+            f"{self.base_url}/upload/image",
+            data=body,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            method="POST",
+        )
+        try:
+            # Large photos need longer than a status request.
+            with urlopen(request, timeout=max(self.timeout_seconds, 60.0)) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+        except HTTPError as exc:
+            raise ComfyUIConnectionError(
+                f"ComfyUI rejected the start picture with HTTP {exc.code}.",
+                category="http_error",
+            ) from exc
+        except (URLError, TimeoutError, OSError) as exc:
+            raise ComfyUIUnavailableError(
+                f"Could not send the start picture to ComfyUI: {exc}",
+                category="connection_error",
+            ) from exc
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ComfyUIConnectionError(
+                "ComfyUI returned invalid JSON for the start picture.",
+                category="invalid_response",
+            ) from exc
+        saved = payload.get("name") if isinstance(payload, dict) else None
+        if not isinstance(saved, str) or not saved:
+            raise ComfyUIConnectionError(
+                "ComfyUI did not confirm the uploaded start picture.",
+                category="invalid_response",
+            )
+        subfolder = payload.get("subfolder")
+        return f"{subfolder}/{saved}" if isinstance(subfolder, str) and subfolder else saved
 
     def _object_info(self) -> dict[str, object]:
         try:
