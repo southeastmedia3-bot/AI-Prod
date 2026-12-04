@@ -66,6 +66,10 @@ class ComfyWorkflowSpec:
     profile_quality: str | None = None
     # Where the file name of a start picture goes, for image-guided workflows.
     image_input: PromptInputBinding | None = None
+    # Set when the model only renders frame counts of the form n * step + 1.
+    frame_count_step: int | None = None
+    # A task's negative prompt is added to the workflow's own instead of replacing it.
+    append_negative: bool = False
 
 
 @dataclass(frozen=True)
@@ -155,6 +159,20 @@ def load_workflow_spec(path: Path) -> ComfyWorkflowSpec:
     profile_family, profile_quality = _parse_profile(payload.get("profile"))
     image_raw = payload.get("image_input")
     image_input = _parse_prompt_binding(image_raw, "start image") if image_raw is not None else None
+    frame_count_step = payload.get("frame_count_step")
+    if frame_count_step is not None and (
+        type(frame_count_step) is not int or frame_count_step <= 0
+    ):
+        raise ComfyUIConnectionError(
+            "Workflow frame_count_step must be a positive integer.",
+            category="invalid_workflow",
+        )
+    negative_mode = payload.get("negative_mode", "replace")
+    if negative_mode not in ("replace", "append"):
+        raise ComfyUIConnectionError(
+            "Workflow negative_mode must be either 'replace' or 'append'.",
+            category="invalid_workflow",
+        )
     spec = ComfyWorkflowSpec(
         payload["workflow"],
         positive,
@@ -167,6 +185,8 @@ def load_workflow_spec(path: Path) -> ComfyWorkflowSpec:
         profile_family,
         profile_quality,
         image_input,
+        frame_count_step,
+        negative_mode == "append",
     )
     nodes = _validate_api_workflow(spec.workflow)
     _validate_binding_in_workflow(nodes, positive, "positive")
@@ -195,6 +215,27 @@ def _parse_profile(value: object) -> tuple[str | None, str | None]:
             category="invalid_workflow",
         )
     return family, quality
+
+
+def renderable_frame_count(spec: ComfyWorkflowSpec, frames: int) -> int:
+    """Round a frame count up to one the model renders without dropping frames."""
+    step = spec.frame_count_step
+    if step is None:
+        return frames
+    return -(-(frames - 1) // step) * step + 1
+
+
+def combined_negative_prompt(spec: ComfyWorkflowSpec, extra: str) -> str:
+    """Return the negative prompt to submit for a task that supplies its own."""
+    binding = spec.negative_prompt
+    if not spec.append_negative or binding is None:
+        return extra
+    node = spec.workflow.get(binding.node_id)
+    inputs = node.get("inputs") if isinstance(node, dict) else None
+    default = inputs.get(binding.input_name) if isinstance(inputs, dict) else None
+    if not isinstance(default, str) or not default.strip():
+        return extra
+    return f"{default}, {extra}"
 
 
 def describe_render_settings(spec: ComfyWorkflowSpec) -> str:

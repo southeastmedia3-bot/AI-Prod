@@ -29,7 +29,9 @@ from ai_production_pipeline_studio.integrations.comfyui import (
     ComfyUIConnectionError,
     ComfyWorkflowSpec,
     PromptInputBinding,
+    combined_negative_prompt,
     load_workflow_spec,
+    renderable_frame_count,
 )
 from ai_production_pipeline_studio.media import (
     assemble_video_clips,
@@ -44,6 +46,7 @@ from ai_production_pipeline_studio.model_routing import (
     uses_legacy_workflow_route,
     workflow_for_output,
 )
+from ai_production_pipeline_studio.qwen import release_qwen_model
 from ai_production_pipeline_studio.storage import TaskStore
 from ai_production_pipeline_studio.subtitles import format_srt
 from ai_production_pipeline_studio.tasks import (
@@ -783,6 +786,7 @@ class TaskEngine:
                 )
         generation_frame_count: int | None = None
         generation_frame_rate: float | None = None
+        source_frame_count: int | None = None
         if task.kind is TaskKind.COMFYUI_VIDEO_GENERATION:
             if (
                 workflow_spec.frame_count_input is None
@@ -802,9 +806,10 @@ class TaskEngine:
                 if workflow_spec.generation_frame_rate is not None
                 else target_frame_rate
             )
-            generation_frame_count = round(
+            source_frame_count = round(
                 expected_frame_count * generation_frame_rate / target_frame_rate
             )
+            generation_frame_count = renderable_frame_count(workflow_spec, source_frame_count)
         positive = task.positive_prompt or task.description or task.title
         negative = task.negative_prompt or None
         negative_binding = workflow_spec.negative_prompt
@@ -849,12 +854,23 @@ class TaskEngine:
             updates={"progress": 10, "current_step": "Submitting ComfyUI workflow"},
         )
         image_name = self._upload_start_image(client, task, workflow_spec)
+        if self.settings.qwen_base_url and self.settings.qwen_model:
+            # A planning model left in memory takes most of the GPU away from rendering.
+            release_qwen_model(
+                base_url=self.settings.qwen_base_url,
+                model=self.settings.qwen_model,
+                api_key=self.settings.qwen_api_key,
+            )
         prompt_id = client.submit_workflow(
             workflow_spec.workflow,
             image_name=image_name,
             image_binding=workflow_spec.image_input if image_name is not None else None,
             positive_prompt=positive,
-            negative_prompt=negative,
+            negative_prompt=(
+                combined_negative_prompt(workflow_spec, negative)
+                if negative is not None
+                else None
+            ),
             positive_binding=workflow_spec.positive_prompt,
             # Without a task negative prompt, the workflow keeps its own default.
             negative_binding=negative_binding if negative is not None else None,
@@ -984,9 +1000,14 @@ class TaskEngine:
                 frame_rate_denominator=expected_fps_denominator,
                 source_frame_rate=workflow_spec.generation_frame_rate,
                 expected_source_frame_count=(
-                    generation_frame_count
+                    source_frame_count
                     if workflow_spec.generation_frame_rate is not None
                     else None
+                ),
+                max_surplus_frames=(
+                    generation_frame_count - source_frame_count
+                    if generation_frame_count is not None and source_frame_count is not None
+                    else 0
                 ),
                 ffmpeg_executable=self.settings.ffmpeg_executable,
                 ffprobe_executable=self.settings.ffprobe_executable,

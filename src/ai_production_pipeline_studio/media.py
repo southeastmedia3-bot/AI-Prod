@@ -491,6 +491,7 @@ def normalize_video_clip(
     frame_rate_denominator: int,
     source_frame_rate: float | None = None,
     expected_source_frame_count: int | None = None,
+    max_surplus_frames: int = 0,
     ffmpeg_executable: str | Path | None = None,
     ffprobe_executable: str | Path | None = None,
     cancel_event: threading.Event | None = None,
@@ -542,7 +543,7 @@ def normalize_video_clip(
     ):
         return metadata
     missing_frames = source_count - actual_frames
-    if not 0 <= missing_frames <= 3:
+    if not -max_surplus_frames <= missing_frames <= 3:
         raise ValueError(
             f"Generated clip has {actual_frames} frames; expected {source_count}. "
             "Only a shortfall of up to three latent-decoding frames can be padded."
@@ -568,7 +569,7 @@ def normalize_video_clip(
     )
     fps_text = f"{frame_rate_numerator}/{frame_rate_denominator}"
     filter_graph = (
-        f"tpad=stop_mode=clone:stop={missing_frames},"
+        f"tpad=stop_mode=clone:stop={max(missing_frames, 0)},"
         f"fps=fps={fps_text}:round=near,"
         f"tpad=stop_mode=clone:stop={expected_frame_count},"
         f"trim=end_frame={expected_frame_count},setpts=PTS-STARTPTS"

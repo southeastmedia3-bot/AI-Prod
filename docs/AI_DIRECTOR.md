@@ -182,7 +182,8 @@ tolerated for three minutes before the job is marked failed.
 After a shot's render has completed, failed or been cancelled, select it, edit its
 prompt or negative prompt if needed, and use **Regenerate selected shot**. Only that
 shot is queued again, with a new seed and the selected render quality for the
-plan's output type. An empty negative prompt keeps the workflow's own default.
+plan's output type. An empty negative prompt keeps the workflow's own default; the
+Wan workflows add a shot's negative prompt to that default instead of replacing it.
 
 Earlier takes and final videos stay on disk and are listed in the plan JSON
 (`previous_task_ids`, `previous_final_videos`). A regenerated plan must be reviewed
@@ -209,6 +210,11 @@ job until its model files have been installed and the live preflight succeeds.
 
 ## Workspace Wan2.2 profile
 
+The Wan workflows declare `frame_count_step: 4`: clips are rendered at the next
+frame count of the form 4n+1 and trimmed to the planned length. Before a render,
+and after Qwen planning, the Studio asks Ollama to unload the planning model so
+that it does not occupy GPU memory.
+
 This workspace includes an API-format ComfyUI workflow at
 `config/wan2.2_ti2v_video_api.json` and a model-path configuration at
 `config/wan2.2_extra_model_paths.yaml`. The profile uses Wan2.2 TI2V 5B for
@@ -217,8 +223,8 @@ describes 24-fps generation. The Studio workflow sets the saved clip's frame
 rate from the exact timeline plan.
 
 For quick drafts, `config/wan2.2_ti2v_video_fast_preview_api.json` keeps the
-planned clip frame counts and frame rate but renders at 640x352 with 8 sampling
-steps. This substantially reduces render cost; expect less fine detail and
+planned clip frame counts and frame rate but renders at 960x544 with 16 sampling
+steps (one 2-second test shot took 88 s on an RTX 3090, against 197 s at full quality). This substantially reduces render cost; expect less fine detail and
 upscaling softness in the final 1080p assembly. Use the standard workflow for
 final-quality shots.
 

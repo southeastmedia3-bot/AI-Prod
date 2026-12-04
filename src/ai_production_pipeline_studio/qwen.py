@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import logging
+import re
 import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
@@ -10,8 +12,67 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ai_production_pipeline_studio.director import ProductionPlan, SelectedModel
 
+logger = logging.getLogger(__name__)
+
 _MAX_RESPONSE_BYTES = 1_000_000
 _MAX_QWEN_SHOTS = 100
+
+# Video models do not follow these, and a resolution or frame rate in a prompt can
+# even be drawn as text.
+_TECHNICAL_TERMS = re.compile(
+    r"\b\d{3,4}\s*[x\u00d7]\s*\d{3,4}(?:\s*(?:px|pixels|resolution))?\b"
+    r"|\b\d+(?:\.\d+)?\s*(?:fps|frames per second)\b",
+    re.IGNORECASE,
+)
+
+_VIDEO_PROMPT_GUIDE = (
+    "Each video prompt is one flowing description of 60 to 110 words, in this order: "
+    "the main subject with its shape, materials and colours; what visibly moves; the "
+    "setting and background; the lighting; the framing and one slow camera movement. "
+    "Repeat the same subject description word for word in every shot that shows it. "
+    "Every shot needs gentle visible motion from the subject, the camera or the light; "
+    "never ask for a frozen, static or locked-off picture. Keep the whole subject "
+    "inside the frame unless the shot is a close-up. Ask for balanced exposure with "
+    "visible detail in the highlights and clear contrast between subject and "
+    "background; even for a bright scene, never stack words such as bright, white, "
+    "glowing or high-key. Describe only what should be seen, without 'no ...' phrases. "
+    "The negative_prompt lists at most eight short unwanted things specific to the shot. "
+)
+
+
+def _clean_prompt(text: str) -> str:
+    cleaned = _TECHNICAL_TERMS.sub("", text)
+    if cleaned == text:
+        return text
+    cleaned = re.sub(r"([,;])(?:\s*[,;])+", r"\1", cleaned)
+    cleaned = re.sub(r"[,;]\s*\.", ".", cleaned)
+    cleaned = re.sub(r"\.(?:\s*[,;.])+", ".", cleaned)
+    cleaned = re.sub(r"\s+([,;.])", r"\1", cleaned)
+    return re.sub(r"\s{2,}", " ", cleaned).strip(" ,;") or text
+
+
+def release_qwen_model(*, base_url: str, model: str, api_key: str = "") -> bool:
+    """Ask an Ollama server to unload the model so that it frees GPU memory.
+
+    Other OpenAI-compatible servers have no such request, so failure is not an error.
+    """
+    try:
+        root = _validate_local_base_url(base_url).removesuffix("/v1")
+        headers = {"Content-Type": "application/json"}
+        if api_key.strip():
+            headers["Authorization"] = f"Bearer {api_key.strip()}"
+        request = urllib.request.Request(
+            f"{root}/api/generate",
+            data=json.dumps({"model": model, "keep_alive": 0}).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=10) as response:
+            response.read(_MAX_RESPONSE_BYTES)
+    except (OSError, ValueError) as exc:
+        logger.info("The planning model was not unloaded: %s", exc)
+        return False
+    return True
 
 
 class _CreativeScene(BaseModel):
@@ -79,7 +140,7 @@ def create_qwen_shot_plan(
     ]
     is_video = output_type == "video"
     prompt_kind = (
-        "video-generation prompts that describe the subject, setting, lighting and motion"
+        "video-generation prompts"
         if is_video
         else "still-image generation prompts"
     )
@@ -109,7 +170,8 @@ def create_qwen_shot_plan(
                     "the motion. "
                     "Do not change timing, duration, or frame ranges. Do not mention "
                     "pixel resolution, frame rate or frame counts in prompts or "
-                    "acceptance criteria."
+                    "acceptance criteria. "
+                    + (_VIDEO_PROMPT_GUIDE if is_video else "")
                 ),
             },
             {
@@ -206,7 +268,7 @@ def create_qwen_shot_plan(
                 "visual_purpose": generated_shots[shot.shot_id].visual_purpose,
                 "shot_size": generated_shots[shot.shot_id].shot_size,
                 "camera_movement": generated_shots[shot.shot_id].camera_movement,
-                "prompt": generated_shots[shot.shot_id].prompt,
+                "prompt": _clean_prompt(generated_shots[shot.shot_id].prompt),
                 "negative_prompt": generated_shots[shot.shot_id].negative_prompt,
                 "continuity_notes": generated_shots[shot.shot_id].continuity_notes,
                 "acceptance_criteria": generated_shots[shot.shot_id].acceptance_criteria,
@@ -228,7 +290,7 @@ def create_qwen_shot_plan(
         for index, scene in enumerate(plan.scenes)
     ]
     updated_jobs = [
-        job.model_copy(update={"prompt": generated_shots[job.shot_id].prompt})
+        job.model_copy(update={"prompt": _clean_prompt(generated_shots[job.shot_id].prompt)})
         for job in plan.generation_jobs
     ]
     updated_models = [

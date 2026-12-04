@@ -57,7 +57,7 @@ from ai_production_pipeline_studio.model_routing import (
     workflow_choices,
     workflow_for_output,
 )
-from ai_production_pipeline_studio.qwen import create_qwen_shot_plan
+from ai_production_pipeline_studio.qwen import create_qwen_shot_plan, release_qwen_model
 from ai_production_pipeline_studio.storage import TaskStore
 from ai_production_pipeline_studio.tasks import ProductionTask, TaskKind, TaskStatus
 from ai_production_pipeline_studio.titles import find_title_font
@@ -104,6 +104,8 @@ class _QwenPlanWorker(QRunnable):
             self.signals.completed.emit(None, str(exc))
         else:
             self.signals.completed.emit(plan, "")
+        finally:
+            release_qwen_model(base_url=self.base_url, model=self.model, api_key=self.api_key)
 
 
 class DirectorPanel(QWidget):
@@ -307,7 +309,7 @@ class DirectorPanel(QWidget):
         self.prompt_editor.setMaximumHeight(90)
         self.negative_prompt_editor = QLineEdit()
         self.negative_prompt_editor.setPlaceholderText(
-            "Negative prompt (optional; leave empty to keep the workflow's default)"
+            "Extra things to avoid (optional; the video workflows keep their standard list)"
         )
         self.regenerate_button = QPushButton("Regenerate selected shot")
         self._wire_button(
