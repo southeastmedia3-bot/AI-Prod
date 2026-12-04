@@ -86,6 +86,8 @@ class ShotPlan(BaseModel):
     acceptance_criteria: list[str] = Field(min_length=1)
     task_id: str | None = None
     previous_task_ids: list[str] = Field(default_factory=list)
+    render_profile: str | None = None
+    quality_warnings: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def frame_range_matches_duration(self) -> ShotPlan:
@@ -298,23 +300,28 @@ class ProductionPlan(BaseModel):
                 raise ValueError("Visual beat order values must be unique and sequential.")
             if len({beat.beat_id for beat in ordered_beats}) != len(ordered_beats):
                 raise ValueError("Visual beat IDs must be unique.")
-            if len(ordered_beats) != len(ordered_shots):
-                raise ValueError("Each timed visual beat must map to exactly one shot.")
             cursor = 0
-            for beat, shot in zip(ordered_beats, ordered_shots, strict=True):
+            shot_index = 0
+            for beat in ordered_beats:
                 if beat.start_frame != cursor:
                     raise ValueError(
                         "Timed visual beats must be contiguous and start at frame zero."
                     )
-                if (shot.visual_beat_id, shot.start_frame, shot.end_frame) != (
-                    beat.beat_id,
-                    beat.start_frame,
-                    beat.end_frame,
+                shot_cursor = beat.start_frame
+                while (
+                    shot_index < len(ordered_shots)
+                    and ordered_shots[shot_index].visual_beat_id == beat.beat_id
+                    and ordered_shots[shot_index].start_frame == shot_cursor
                 ):
+                    shot_cursor = ordered_shots[shot_index].end_frame
+                    shot_index += 1
+                if shot_cursor != beat.end_frame:
                     raise ValueError(
                         "Each shot must preserve its timed visual beat ID and frame range."
                     )
                 cursor = beat.end_frame
+            if shot_index != len(ordered_shots):
+                raise ValueError("Every shot must preserve its timed visual beat ID.")
             if cursor != self.target_total_frames:
                 raise ValueError(
                     "Timed visual beats must cover target_total_frames exactly."
@@ -393,6 +400,40 @@ def _extract_timed_visual_beats(
     return beats
 
 
+def _split_range(start_frame: int, end_frame: int, max_frames: int) -> list[tuple[int, int]]:
+    """Split a frame range into the fewest near-equal parts no longer than max_frames."""
+    length = end_frame - start_frame
+    parts = -(-length // max_frames)
+    base, remainder = divmod(length, parts)
+    ranges = []
+    cursor = start_frame
+    for index in range(parts):
+        size = base + (1 if index < remainder else 0)
+        ranges.append((cursor, cursor + size))
+        cursor += size
+    return ranges
+
+
+def _brief_context(brief: str) -> str:
+    """Return the brief without its timed-beat lines and bare headings."""
+    lines = (line.strip() for line in brief.splitlines())
+    return "\n".join(
+        line
+        for line in lines
+        if line and not line.endswith(":") and _TIMED_BEAT_PATTERN.match(line) is None
+    )
+
+
+def _part_note(part: int, parts: int) -> str:
+    if parts == 1:
+        return ""
+    if part == 1:
+        return "This is the opening moment of the action."
+    if part == parts:
+        return "The same action continues and concludes."
+    return "The same action continues."
+
+
 def build_production_plan(
     *,
     brief: str,
@@ -403,6 +444,7 @@ def build_production_plan(
     height: int = 1080,
     deliverable: str = "Multi-shot video",
     max_shot_duration_frames: int | None = None,
+    output_type: str = "video",
 ) -> ProductionPlan:
     """Create an editable, deterministic first-pass plan without claiming AI inference."""
     brief = brief.strip()
@@ -428,14 +470,25 @@ def build_production_plan(
     if max_shot_duration_frames is not None and max_shot_duration_frames <= 0:
         raise ValueError("A known maximum shot duration must be a positive frame count.")
     shot_span = max_shot_duration_frames or max(1, math.ceil(float(frame_rate) * 5))
-    shot_ranges = (
-        [(beat.start_frame, beat.end_frame) for beat in visual_beats]
-        if visual_beats
-        else [
-            (start, min(start + shot_span, total_frames))
+    is_video = output_type == "video"
+    # Each entry: (start, end, beat or None, part number, part count).
+    shot_ranges: list[tuple[int, int, TimedVisualBeat | None, int, int]] = []
+    if visual_beats:
+        for beat in visual_beats:
+            # Stills have no clip length, so only video plans split long beats.
+            limit = shot_span if is_video else beat.end_frame - beat.start_frame
+            parts = _split_range(beat.start_frame, beat.end_frame, limit)
+            shot_ranges.extend(
+                (start, end, beat, number, len(parts))
+                for number, (start, end) in enumerate(parts, start=1)
+            )
+    else:
+        shot_ranges = [
+            (start, min(start + shot_span, total_frames), None, 1, 1)
             for start in range(0, total_frames, shot_span)
         ]
-    )
+    split_beats = any(parts > 1 for *_, parts in shot_ranges)
+    context = _brief_context(brief)
     shot_count = len(shot_ranges)
     base_title = brief.splitlines()[0][:160]
     shots: list[ShotPlan] = []
@@ -443,27 +496,54 @@ def build_production_plan(
     clips: list[TimelineClip] = []
     jobs: list[GenerationJob] = []
 
-    for index, (start_frame, end_frame) in enumerate(shot_ranges):
+    for index, (start_frame, end_frame, visual_beat, part, parts) in enumerate(shot_ranges):
         scene_index = index // 3
         scene_id = f"scene-{scene_index + 1:02d}"
         shot_id = f"shot-{index + 1:03d}"
         duration = end_frame - start_frame
-        visual_beat = visual_beats[index] if visual_beats else None
         shot_kind, shot_size, camera = _SHOT_TYPES[index % len(_SHOT_TYPES)]
         purpose = visual_beat.description if visual_beat else (
             f"{shot_kind} for {base_title}; use this beat to advance the supplied brief "
             "without inventing unprovided product or character facts."
         )
-        prompt = (
-            f"{brief}\n\nStoryboard still for shot {index + 1} of {shot_count}. "
-            f"Visual beat: {purpose} "
-            "Maintain the same visual identity and style across shots."
-        )
+        if not is_video:
+            prompt = (
+                f"{brief}\n\nStoryboard still for shot {index + 1} of {shot_count}. "
+                f"Visual beat: {purpose} "
+                "Maintain the same visual identity and style across shots."
+            )
+        else:
+            # The line shown in the shot table comes first and differs between shots.
+            if visual_beat:
+                note = _part_note(part, parts)
+                lead = (
+                    f"{visual_beat.description.rstrip('.')}. {note}"
+                    if note
+                    else visual_beat.description
+                )
+            else:
+                lead = f"{shot_kind}: {shot_size.lower()} shot, {camera.lower()}."
+            prompt = "\n\n".join(
+                filter(
+                    None,
+                    (
+                        lead,
+                        context if visual_beat else brief,
+                        (
+                            "One continuous video shot. Keep the same subject, style and "
+                            "lighting across shots."
+                        ),
+                    ),
+                )
+            )[:20_000]
+        if parts > 1:
+            purpose = f"{purpose} (part {part} of {parts})"[:2000]
         shot = ShotPlan(
             shot_id=shot_id,
             scene_id=scene_id,
             order=index + 1,
-            title=f"{index + 1:02d} — {shot_kind}",
+            title=f"{index + 1:02d} — {shot_kind}"
+            + (f" (part {part}/{parts})" if parts > 1 else ""),
             start_frame=start_frame,
             end_frame=end_frame,
             duration_frames=duration,
@@ -476,10 +556,20 @@ def build_production_plan(
                 "No video model or duration capability has been verified. This is an "
                 "editorial shot breakdown, not a promise that a generator supports this length."
             ),
-            acceptance_criteria=[
-                "If generated, the storyboard image must be readable and saved as a real output.",
-                "A still storyboard does not satisfy the planned video duration.",
-            ],
+            acceptance_criteria=(
+                [
+                    "The clip must show the planned action with a readable picture.",
+                    "A person must accept the picture before final assembly.",
+                ]
+                if is_video
+                else [
+                    (
+                        "If generated, the storyboard image must be readable and saved "
+                        "as a real output."
+                    ),
+                    "A still storyboard does not satisfy the planned video duration.",
+                ]
+            ),
         )
         shots.append(shot)
         clips.append(
@@ -577,7 +667,7 @@ def build_production_plan(
                 detail=(
                     f"{len(shots)} contiguous shot ranges sum to {total_frames} frames."
                     if not visual_beats
-                    else f"{len(visual_beats)} explicit timed beats map one-to-one to "
+                    else f"{len(visual_beats)} explicit timed beats map to "
                     f"{len(shots)} shots and cover {total_frames} frames."
                 ),
             ),
@@ -598,7 +688,12 @@ def build_production_plan(
                 "The five-second editorial shot span is for planning only; it is not "
                 "model capability metadata."
                 if not visual_beats
-                else "Explicit timed visual beats are preserved exactly as shot frame ranges."
+                else (
+                    f"Timed beats longer than {shot_span} frames are split into consecutive "
+                    "shots. Each shot is generated separately, so check continuity between them."
+                    if split_beats
+                    else "Explicit timed visual beats are preserved exactly as shot frame ranges."
+                )
             ),
             "Voice-over, music and subtitles were not requested or generated by the planner.",
             "Real video generation, timeline assembly and export validation remain unverified.",

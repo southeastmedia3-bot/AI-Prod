@@ -217,10 +217,13 @@ Studio hero shot with end-card space (23–30s)."""
         for shot in user_message["shots_in_order"]
     ] == [
         ("beat-001", 0, 150),
-        ("beat-002", 150, 420),
-        ("beat-003", 420, 690),
-        ("beat-004", 690, 900),
+        ("beat-002", 150, 285),
+        ("beat-002", 285, 420),
+        ("beat-003", 420, 555),
+        ("beat-003", 555, 690),
+        ("beat-004", 690, 795),
+        ("beat-004", 795, 900),
     ]
     assert [
         (shot.start_frame, shot.end_frame) for shot in updated.shots
-    ] == [(0, 150), (150, 420), (420, 690), (690, 900)]
+    ] == [(shot.start_frame, shot.end_frame) for shot in plan.shots]

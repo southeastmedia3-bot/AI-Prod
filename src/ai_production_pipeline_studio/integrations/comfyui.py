@@ -61,6 +61,8 @@ class ComfyWorkflowSpec:
     frame_count_input: PromptInputBinding | None = None
     frame_rate_input: PromptInputBinding | None = None
     generation_frame_rate: float | None = None
+    profile_family: str | None = None
+    profile_quality: str | None = None
 
 
 @dataclass(frozen=True)
@@ -147,6 +149,7 @@ def load_workflow_spec(path: Path) -> ComfyWorkflowSpec:
                 "Video frame-count and frame-rate mappings must target different inputs.",
                 category="invalid_workflow",
             )
+    profile_family, profile_quality = _parse_profile(payload.get("profile"))
     spec = ComfyWorkflowSpec(
         payload["workflow"],
         positive,
@@ -156,6 +159,8 @@ def load_workflow_spec(path: Path) -> ComfyWorkflowSpec:
         frame_count_input,
         frame_rate_input,
         float(generation_frame_rate) if generation_frame_rate is not None else None,
+        profile_family,
+        profile_quality,
     )
     nodes = _validate_api_workflow(spec.workflow)
     _validate_binding_in_workflow(nodes, positive, "positive")
@@ -168,6 +173,39 @@ def load_workflow_spec(path: Path) -> ComfyWorkflowSpec:
     if frame_rate_input is not None:
         _validate_numeric_binding_in_workflow(nodes, frame_rate_input, "video frame-rate")
     return spec
+
+
+def _parse_profile(value: object) -> tuple[str | None, str | None]:
+    """Read the optional marker that groups draft and full versions of one workflow."""
+    if value is None:
+        return None, None
+    family = value.get("family") if isinstance(value, dict) else None
+    quality = value.get("quality") if isinstance(value, dict) else None
+    if not isinstance(family, str) or not family or quality not in {"draft", "full"}:
+        raise ComfyUIConnectionError(
+            "Workflow profile needs a family name and a quality of 'draft' or 'full'.",
+            category="invalid_workflow",
+        )
+    return family, quality
+
+
+def describe_render_settings(spec: ComfyWorkflowSpec) -> str:
+    """Summarize the resolution and sampling steps declared in a workflow."""
+    size = steps = None
+    for node in spec.workflow.values():
+        inputs = node.get("inputs") if isinstance(node, dict) else None
+        if not isinstance(inputs, dict):
+            continue
+        width, height = inputs.get("width"), inputs.get("height")
+        if size is None and type(width) is int and type(height) is int:
+            size = f"{width}x{height}"
+        if steps is None and type(inputs.get("steps")) is int:
+            steps = f"{inputs['steps']} steps"
+    parts = [part for part in (size, steps) if part]
+    label = ", ".join(parts) or "settings not declared"
+    if spec.profile_quality:
+        return f"{spec.profile_quality.capitalize()} ({label})"
+    return label
 
 
 def _parse_prompt_binding(value: object, label: str) -> PromptInputBinding:
@@ -430,18 +468,44 @@ class ComfyUIClient:
         poll_interval_seconds: float = 1.0,
         cancel_event: threading.Event | None = None,
         on_update: Callable[[ComfyJobUpdate], None] | None = None,
+        unavailable_grace_seconds: float = 180.0,
     ) -> dict[str, object]:
         _validate_prompt_id(prompt_id)
         deadline = time.monotonic() + timeout_seconds
         last_state: ComfyJobState | None = None
         absent_polls = 0
+        unavailable_since: float | None = None
         while time.monotonic() < deadline:
             if cancel_event is not None and cancel_event.is_set():
                 raise ComfyUIConnectionError(
                     f"ComfyUI task was cancelled. {self._stop_remote_job(prompt_id)}",
                     category="cancelled",
                 )
-            history = self.workflow_history(prompt_id)
+            try:
+                history = self.workflow_history(prompt_id)
+                queued, running = (
+                    (False, False)
+                    if history is not None
+                    else self._queue_contains_prompt(prompt_id)
+                )
+            except ComfyUIUnavailableError:
+                # A busy GPU can stall the API; only a lasting outage fails the job.
+                now = time.monotonic()
+                if unavailable_since is None:
+                    unavailable_since = now
+                    self._emit_update(
+                        on_update,
+                        prompt_id,
+                        last_state or ComfyJobState.QUEUED,
+                        "ComfyUI is not responding; still waiting",
+                    )
+                if now - unavailable_since >= unavailable_grace_seconds:
+                    raise
+                time.sleep(min(poll_interval_seconds, max(0, deadline - now)))
+                continue
+            if unavailable_since is not None:
+                unavailable_since = None
+                last_state = None  # Report the current state again after recovery.
             if history is not None:
                 state, detail = _history_state(history)
                 if state in {ComfyJobState.FAILED, ComfyJobState.INTERRUPTED}:
@@ -452,7 +516,6 @@ class ComfyUIClient:
                     return history
                 absent_polls = 0
             else:
-                queued, running = self._queue_contains_prompt(prompt_id)
                 if queued:
                     state, detail = ComfyJobState.QUEUED, "Queued in ComfyUI"
                 elif running:

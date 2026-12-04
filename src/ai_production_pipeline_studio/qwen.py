@@ -54,6 +54,7 @@ def create_qwen_shot_plan(
     model: str,
     timeout_seconds: float,
     api_key: str = "",
+    output_type: str = "video",
 ) -> ProductionPlan:
     """Enrich a validated plan using an OpenAI-compatible local Qwen endpoint."""
     base_url = _validate_local_base_url(base_url)
@@ -76,6 +77,12 @@ def create_qwen_shot_plan(
         }
         for shot in plan.shots
     ]
+    is_video = output_type == "video"
+    prompt_kind = (
+        "video-generation prompts that describe the subject, setting, lighting and motion"
+        if is_video
+        else "still-image generation prompts"
+    )
     request_payload = {
         "model": model,
         "temperature": 0.4,
@@ -93,11 +100,16 @@ def create_qwen_shot_plan(
                     "You are a film pre-production assistant. Return only a JSON object "
                     "matching the requested structure. Do not invent product, character, "
                     "brand, location, or technical facts absent from the brief. Create "
-                    "coherent visual beats and image-generation prompts. Keep every "
+                    f"coherent visual beats and {prompt_kind}. Keep every "
                     "provided scene_id and shot_id unchanged and use each exactly once. "
                     "Honor each shot's provided visual_beat_id and visual_purpose. "
                     "Do not merge, reorder, reinterpret, or omit explicit timed beats. "
-                    "Do not change timing, duration, or frame ranges."
+                    "Consecutive shots with the same visual_beat_id are parts of one "
+                    "action: keep subject, setting and lighting identical and continue "
+                    "the motion. "
+                    "Do not change timing, duration, or frame ranges. Do not mention "
+                    "pixel resolution, frame rate or frame counts in prompts or "
+                    "acceptance criteria."
                 ),
             },
             {
@@ -108,7 +120,7 @@ def create_qwen_shot_plan(
                         "deliverable": plan.deliverable,
                         "duration_seconds": plan.target_duration_seconds,
                         "frame_rate": plan.target_frame_rate,
-                        "resolution": plan.resolution,
+                        "aspect_ratio": plan.aspect_ratio,
                         "scene_ids_in_order": expected_scene_ids,
                         "shots_in_order": expected_shots,
                         "required_output": {

@@ -1,13 +1,62 @@
 from __future__ import annotations
 
 import hashlib
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
 from ai_production_pipeline_studio.config import AppSettings
-from ai_production_pipeline_studio.integrations.comfyui import load_workflow_spec
+from ai_production_pipeline_studio.integrations.comfyui import (
+    ComfyUIConnectionError,
+    describe_render_settings,
+    load_workflow_spec,
+)
 
 WorkflowOutput = Literal["image", "video"]
+
+
+@dataclass(frozen=True)
+class WorkflowChoice:
+    path: Path
+    label: str
+    quality: str | None  # "draft", "full", or None for a workflow without a profile.
+
+
+def workflow_choices(
+    settings: AppSettings,
+    output_type: WorkflowOutput,
+) -> list[WorkflowChoice]:
+    """Return the configured workflow plus its other quality versions, configured first.
+
+    Versions are files in the same folder that declare the same profile family.
+    """
+    configured = workflow_for_output(settings, output_type)
+    if configured is None or not configured.is_file():
+        return []
+    spec = load_workflow_spec(configured)
+    if spec.output_type != output_type:
+        return []
+    choices = [WorkflowChoice(configured, describe_render_settings(spec), spec.profile_quality)]
+    if spec.profile_family is None:
+        return choices
+    qualities = {spec.profile_quality}
+    for sibling in sorted(configured.parent.glob("*.json")):
+        if sibling == configured:
+            continue
+        try:
+            other = load_workflow_spec(sibling)
+        except (ComfyUIConnectionError, OSError, ValueError):
+            continue
+        if (
+            other.profile_family == spec.profile_family
+            and other.output_type == output_type
+            and other.profile_quality not in qualities
+        ):
+            qualities.add(other.profile_quality)
+            choices.append(
+                WorkflowChoice(sibling, describe_render_settings(other), other.profile_quality)
+            )
+    return choices
 
 
 def workflow_for_output(

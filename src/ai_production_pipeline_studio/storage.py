@@ -355,6 +355,9 @@ class TaskStore:
                     "previous_task_ids": [*shot.previous_task_ids, shot.task_id],
                     "status": ShotStatus.QUEUED,
                     "generated_assets": [],
+                    "seed": None,
+                    "render_profile": task.render_profile,
+                    "quality_warnings": [],
                     "prompt": prompt,
                     "negative_prompt": task.negative_prompt or "",
                     "prompt_version": shot.prompt_version + (prompt != shot.prompt),
@@ -402,6 +405,103 @@ class TaskStore:
                 VALUES (?, ?, 'created', ?)
                 """,
                 (task.task_id, now, f"Regenerating {shot_id} of Director plan {plan_id}."),
+            )
+            connection.execute(
+                """
+                UPDATE director_plans SET status = ?, updated_at = ?, plan_json = ?
+                WHERE plan_id = ?
+                """,
+                (updated.status.value, now, updated.model_dump_json(), plan_id),
+            )
+        return updated
+
+    def select_director_take(
+        self,
+        plan_id: str,
+        shot_id: str,
+        task_id: str,
+    ) -> ProductionPlan:
+        """Make an earlier completed take the current one for a shot."""
+        finished = {TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED}
+        now = datetime.now(timezone.utc).isoformat()
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT plan_json FROM director_plans WHERE plan_id = ?", (plan_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Unknown director plan: {plan_id}")
+            plan = ProductionPlan.model_validate_json(row["plan_json"])
+            shot = next((item for item in plan.shots if item.shot_id == shot_id), None)
+            if shot is None:
+                raise KeyError(f"Unknown director shot: {shot_id}")
+            if task_id not in shot.previous_task_ids:
+                raise ValueError("Choose an earlier take of this shot.")
+
+            def stored_task(wanted: str) -> ProductionTask | None:
+                found = connection.execute(
+                    "SELECT task_json FROM tasks WHERE task_id = ?", (wanted,)
+                ).fetchone()
+                return ProductionTask.model_validate_json(found["task_json"]) if found else None
+
+            take = stored_task(task_id)
+            if take is None or take.status is not TaskStatus.COMPLETED:
+                raise ValueError("Only a completed take can be used.")
+            if not take.output_artifacts or not all(p.is_file() for p in take.output_artifacts):
+                raise ValueError("The files for that take are missing.")
+            current = stored_task(shot.task_id) if shot.task_id else None
+            if current is None or current.status not in finished:
+                raise ValueError("Wait for this shot's current render to finish, or cancel it.")
+            if plan.assembly_task_id is not None:
+                assembly = stored_task(plan.assembly_task_id)
+                if assembly is not None and assembly.status not in finished:
+                    raise ValueError("Wait for final-video assembly to finish, or cancel it.")
+
+            prompt = take.positive_prompt or shot.prompt
+            others = [item for item in shot.previous_task_ids if item != task_id]
+            new_shot = shot.model_copy(
+                update={
+                    "task_id": task_id,
+                    "previous_task_ids": [*others, current.task_id],
+                    "status": ShotStatus.COMPLETED,
+                    "generated_assets": [str(path) for path in take.output_artifacts],
+                    "seed": take.seed,
+                    "render_profile": take.render_profile,
+                    "quality_warnings": list(take.quality_warnings),
+                    "prompt": prompt,
+                    "negative_prompt": take.negative_prompt or "",
+                    "prompt_version": shot.prompt_version + (prompt != shot.prompt),
+                }
+            )
+            final_videos = list(plan.previous_final_videos)
+            if plan.final_video_path is not None:
+                final_videos.append(plan.final_video_path)
+            updated = plan.model_copy(
+                update={
+                    "status": DirectorPlanStatus.QUEUED,
+                    "shots": [new_shot if item.shot_id == shot_id else item for item in plan.shots],
+                    "generation_jobs": [
+                        job.model_copy(
+                            update={"task_id": task_id, "status": "completed", "prompt": prompt}
+                        )
+                        if job.shot_id == shot_id
+                        else job
+                        for job in plan.generation_jobs
+                    ],
+                    "assembly_task_id": None,
+                    "final_video_path": None,
+                    "previous_final_videos": final_videos,
+                    "validation_checks": [
+                        check for check in plan.validation_checks if check.name != "final_video"
+                    ],
+                }
+            )
+            connection.execute(
+                """
+                INSERT INTO task_events (task_id, created_at, event_type, message)
+                VALUES (?, ?, 'progress', ?)
+                """,
+                (task_id, now, f"Selected as the current take of {shot_id}."),
             )
             connection.execute(
                 """

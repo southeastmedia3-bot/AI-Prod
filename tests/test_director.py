@@ -66,7 +66,6 @@ Studio hero shot with end-card space (23–30s)."""
     )
 
     assert len(plan.visual_beats) == 4
-    assert len(plan.shots) == 4
     assert [(beat.start_frame, beat.end_frame) for beat in plan.visual_beats] == [
         (0, 150),
         (150, 420),
@@ -75,9 +74,12 @@ Studio hero shot with end-card space (23–30s)."""
     ]
     assert [(shot.start_frame, shot.end_frame, shot.visual_beat_id) for shot in plan.shots] == [
         (0, 150, "beat-001"),
-        (150, 420, "beat-002"),
-        (420, 690, "beat-003"),
-        (690, 900, "beat-004"),
+        (150, 285, "beat-002"),
+        (285, 420, "beat-002"),
+        (420, 555, "beat-003"),
+        (555, 690, "beat-003"),
+        (690, 795, "beat-004"),
+        (795, 900, "beat-004"),
     ]
 
 

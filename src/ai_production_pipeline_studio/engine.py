@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import subprocess
 import threading
+import time
 import traceback
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
@@ -31,6 +32,7 @@ from ai_production_pipeline_studio.integrations.comfyui import (
 from ai_production_pipeline_studio.media import (
     assemble_video_clips,
     find_media_executable,
+    inspect_clip_picture,
     normalize_video_clip,
     probe_media_file,
 )
@@ -59,6 +61,7 @@ class TaskEngine:
         settings: AppSettings,
         *,
         on_change: Callable[[], None] | None = None,
+        service_check_interval_seconds: float = 10.0,
     ) -> None:
         self.store = store
         self.settings = settings
@@ -67,6 +70,11 @@ class TaskEngine:
         self._shutdown_event = threading.Event()
         self._active_lock = threading.Lock()
         self._active: dict[str, threading.Event] = {}
+        # Tasks that began waiting for ComfyUI in this session. Older waiting tasks
+        # are left for a manual retry so that opening the app never starts a render.
+        self._waiting: set[str] = set()
+        self._service_check_interval = service_check_interval_seconds
+        self._next_service_check = 0.0
         self._thread = threading.Thread(
             target=self._run,
             name="production-task-worker",
@@ -150,6 +158,10 @@ class TaskEngine:
 
     def _run(self) -> None:
         while not self._shutdown_event.is_set():
+            try:
+                self._resume_waiting_tasks()
+            except Exception:
+                logger.exception("Could not resume tasks waiting for ComfyUI")
             task = self.store.claim_next_pending()
             if task is None:
                 self._wake_event.wait(timeout=0.5)
@@ -194,6 +206,43 @@ class TaskEngine:
                 with self._active_lock:
                     self._active.pop(task.task_id, None)
                 self._notify()
+
+    def _resume_waiting_tasks(self) -> None:
+        """Requeue tasks that never reached ComfyUI once its API answers again."""
+        if not self._waiting or time.monotonic() < self._next_service_check:
+            return
+        self._next_service_check = time.monotonic() + self._service_check_interval
+        for task_id in list(self._waiting):
+            task = self.store.get_task(task_id)
+            if task is None or task.status is not TaskStatus.WAITING_FOR_SERVICE:
+                self._waiting.discard(task_id)
+        if not self._waiting:
+            return
+        try:
+            ComfyUIClient(
+                self.settings.comfyui_base_url,
+                self.settings.connection_timeout_seconds,
+            ).health_check()
+        except ComfyUIConnectionError:
+            return
+        for task_id in list(self._waiting):
+            self._waiting.discard(task_id)
+            try:
+                self.store.transition(
+                    task_id,
+                    TaskStatus.RETRYING,
+                    message="ComfyUI is available again; resuming",
+                    updates={"error_info": None, "started_at": None},
+                )
+                self.store.transition(
+                    task_id,
+                    TaskStatus.PENDING,
+                    message="Resumed after waiting for ComfyUI",
+                    updates={"progress": 0},
+                )
+            except (KeyError, ValueError):
+                logger.info("Task %s changed while it was being resumed", task_id)
+        self._notify()
 
     def _record_shutdown_interruption(self, task_id: str) -> None:
         """Leave a task stopped by app shutdown retryable; only users cancel tasks."""
@@ -623,11 +672,15 @@ class TaskEngine:
                 updates={"error_info": str(exc)},
             )
             self._append_log(waiting, str(exc))
+            self._waiting.add(task.task_id)
+            self._next_service_check = time.monotonic() + self._service_check_interval
             return
         expected_output_type = (
             "video" if task.kind is TaskKind.COMFYUI_VIDEO_GENERATION else "image"
         )
-        workflow_path = workflow_for_output(self.settings, expected_output_type)
+        workflow_path = task.workflow_file or workflow_for_output(
+            self.settings, expected_output_type
+        )
         if workflow_path is None:
             raise RuntimeError(
                 f"No ComfyUI {expected_output_type} workflow is configured. Select an "
@@ -642,7 +695,9 @@ class TaskEngine:
                 f"This task requires a ComfyUI {expected_output_type} workflow, but the "
                 f"configured workflow declares {workflow_spec.output_type!r} output."
             )
-        legacy_route = uses_legacy_workflow_route(self.settings, expected_output_type)
+        legacy_route = task.workflow_file is None and uses_legacy_workflow_route(
+            self.settings, expected_output_type
+        )
         if legacy_route:
             positive_node = self.settings.comfyui_positive_prompt_node_id
             positive_input = self.settings.comfyui_positive_prompt_input
@@ -762,6 +817,11 @@ class TaskEngine:
                     "remote_job_status": ComfyJobState.QUEUED.value,
                     "current_step": f"ComfyUI job queued: {prompt_id}",
                     "progress": 15,
+                    "seed": (
+                        stable_task_seed(task.task_id)
+                        if workflow_spec.seed_input is not None
+                        else None
+                    ),
                 }
             ),
             event=(
@@ -864,6 +924,16 @@ class TaskEngine:
                     path for path in verified_outputs if path != source_video
                 ]
                 verified_outputs.append(normalized_path)
+        quality_warnings: list[str] = []
+        if video is not None:
+            try:
+                quality_warnings = inspect_clip_picture(
+                    Path(str(video["path"])),
+                    ffmpeg_executable=self.settings.ffmpeg_executable,
+                )
+            except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                logger.warning("Could not check the picture of task %s: %s", task.task_id, exc)
+                quality_warnings = ["picture not checked"]
         self._append_log(
             current,
             f"ComfyUI prompt {prompt_id} completed. Retrieved {len(outputs)} file(s): "
@@ -878,6 +948,7 @@ class TaskEngine:
                 "output_artifacts": verified_outputs,
                 "remote_job_status": ComfyJobState.COMPLETED.value,
                 "remote_output_metadata": metadata,
+                "quality_warnings": quality_warnings,
             },
         )
         if task.kind is TaskKind.COMFYUI_VIDEO_GENERATION:
@@ -917,7 +988,8 @@ class TaskEngine:
             message=f"ComfyUI job completed; {len(outputs)} output file(s) verified",
             updates={
                 "progress": 100,
-                "current_step": "ComfyUI outputs retrieved and verified",
+                "current_step": "ComfyUI outputs retrieved and verified"
+                + (f"; check picture: {', '.join(quality_warnings)}" if quality_warnings else ""),
                 "error_info": None,
             },
         )

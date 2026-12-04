@@ -111,6 +111,11 @@ class ProductionTask(BaseModel):
     expected_frame_rate_numerator: int | None = Field(default=None, gt=0)
     expected_frame_rate_denominator: int | None = Field(default=None, gt=0)
     campaign_profile: Literal["draft", "final"] | None = None
+    # A workflow pinned at approval time; otherwise the configured workflow is used.
+    workflow_file: Path | None = None
+    render_profile: str | None = Field(default=None, max_length=200)
+    seed: int | None = Field(default=None, ge=0)
+    quality_warnings: list[str] = Field(default_factory=list)
     director_plan_id: str | None = None
     status: TaskStatus = TaskStatus.PENDING
     project_root: Path | None = None

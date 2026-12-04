@@ -313,15 +313,15 @@ def test_video_workflow_queues_one_exact_frame_count_task_per_shot(
     queued_plan = store.get_director_plan(plan_id)
     tasks = store.list_tasks()
     assert queued_plan is not None
-    assert len(tasks) == 4
-    assert [task.kind for task in tasks] == [TaskKind.COMFYUI_VIDEO_GENERATION] * 4
+    assert len(tasks) == 7  # Beats over five seconds are split.
+    assert [task.kind for task in tasks] == [TaskKind.COMFYUI_VIDEO_GENERATION] * 7
     tasks_by_id = {task.task_id: task for task in tasks}
     assert [
         tasks_by_id[shot.task_id].expected_frame_count
         for shot in queued_plan.shots
         if shot.task_id is not None
-    ] == [150, 270, 270, 210]
-    assert [job.task for job in queued_plan.generation_jobs] == ["video_clip"] * 4
+    ] == [150, 135, 135, 135, 135, 105, 105]
+    assert [job.task for job in queued_plan.generation_jobs] == ["video_clip"] * 7
     assert queued_plan.workflow_requirements[0].name == "ComfyUI video-generation workflow"
     assert next(
         item for item in queued_plan.workflow_requirements

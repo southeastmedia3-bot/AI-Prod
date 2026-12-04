@@ -32,11 +32,13 @@ autonomous film-generation system.
   Durations that cannot be represented as an integer number of frames are
   rejected rather than silently rounded.
 - Preserve explicit timed beats when they are written one per line with a
-  trailing range such as `Macro hinge detail (0–5s).` Each range becomes one
-  shot, must be contiguous from zero through the selected duration, and must
-  land on whole frames at the selected frame rate. Qwen receives those exact
-  shot IDs, beat descriptions, and frame boundaries; it only enriches creative
-  text and prompts.
+  trailing range such as `Macro hinge detail (0–5s).` Ranges must be contiguous
+  from zero through the selected duration and must land on whole frames at the
+  selected frame rate. In a video plan, a beat longer than five seconds is split
+  into near-equal consecutive shots with the same total frames; storyboard plans
+  keep one shot per beat. Split shots are generated separately, so check
+  continuity between them. Qwen receives the exact shot IDs, beat descriptions,
+  and frame boundaries; it only enriches creative text and prompts.
 - Persist and reopen plans in the same SQLite database as the durable task queue.
 - When a local ComfyUI API workflow is configured, check its prompt mappings,
   server health and workflow node classes asynchronously. Explicitly approve
@@ -71,11 +73,46 @@ autonomous film-generation system.
 - Track task status and verified output paths in the saved plan. Double-click
   a shot row to open its first verified output.
 
+## Draft and full quality
+
+**Render quality** lists the configured workflow and, when it declares a profile,
+its other quality version from the same folder. The configured one stays selected
+until you change it. The choice applies to the next approval or regeneration and
+is saved on those tasks, so a later retry renders the same way. Draft output is
+for checking the process; it is often blurred, washed out or nearly black.
+
+A workflow takes part by declaring a shared family name and its quality:
+
+```json
+"profile": {"family": "wan22-ti2v-5b-text", "quality": "draft"}
+```
+
+## Reviewing shots and takes
+
+Each finished video clip is sampled for clearly broken pictures. The shot table
+shows `check:` followed by **nearly black**, **nearly blank white**,
+**mostly near-white** or **no visible motion**. These are warnings only. Blur,
+dim murky pictures and wrong subject matter are not detected, so every shot still
+needs a person to look at it. The assembly confirmation repeats the warnings and
+lists shots whose current take has not been opened since the app started.
+
+**Takes** lists every take of the selected shot with its quality and warnings.
+**Open selected shot output** opens the chosen take. **Use this take** makes an
+earlier completed take current again, restores its prompt, and requires the final
+video to be assembled again. **Show plan JSON** reveals the full plan.
+
+## When ComfyUI is unavailable
+
+A task that finds ComfyUI offline waits and resumes by itself when the API answers
+again. Tasks left waiting from an earlier session are not started automatically;
+use **Retry selected**. While a job is running, status requests that fail are
+tolerated for three minutes before the job is marked failed.
+
 ## Regenerating one shot
 
 After a shot's render has completed, failed or been cancelled, select it, edit its
 prompt or negative prompt if needed, and use **Regenerate selected shot**. Only that
-shot is queued again, with a new seed and the currently configured workflow for the
+shot is queued again, with a new seed and the selected render quality for the
 plan's output type. An empty negative prompt keeps the workflow's own default.
 
 Earlier takes and final videos stay on disk and are listed in the plan JSON

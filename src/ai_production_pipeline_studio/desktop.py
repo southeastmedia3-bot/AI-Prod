@@ -41,6 +41,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QMainWindow,
@@ -184,6 +185,8 @@ class SettingsDialog(QDialog):
         self.ffprobe_path = QLineEdit(
             str(settings.ffprobe_executable) if settings.ffprobe_executable else ""
         )
+        for tool_path in (self.blender_path, self.ffmpeg_path, self.ffprobe_path):
+            tool_path.setPlaceholderText("Leave empty to detect automatically")
         self.default_frame_rate = QDoubleSpinBox()
         self.default_frame_rate.setRange(1.0, 240.0)
         self.default_frame_rate.setSingleStep(1.0)
@@ -671,7 +674,11 @@ class StudioWindow(QMainWindow):
         self.task_table.setHorizontalHeaderLabels(
             ["Task", "Status", "Progress", "Current step", "Updated"]
         )
-        self.task_table.horizontalHeader().setStretchLastSection(True)
+        task_header = self.task_table.horizontalHeader()
+        for column in (1, 2, 4):
+            task_header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
+        task_header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        self.task_table.setColumnWidth(0, 280)
         self.task_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         register_input(
             self.action_registry,
@@ -1546,8 +1553,9 @@ class StudioWindow(QMainWindow):
         self, plan_id: str, output_type: WorkflowOutput
     ) -> None:
         settings = self.settings
+        pinned = self.director_panel.pending_workflow()
         worker = Worker(
-            lambda: self._director_workflow_preflight(settings, output_type),
+            lambda: self._director_workflow_preflight(settings, output_type, pinned),
             "AI Director ComfyUI preflight",
         )
         worker.signals.completed.connect(
@@ -1557,10 +1565,12 @@ class StudioWindow(QMainWindow):
 
     @staticmethod
     def _director_workflow_preflight(
-        settings: AppSettings, output_type: WorkflowOutput
+        settings: AppSettings,
+        output_type: WorkflowOutput,
+        pinned_workflow: Path | None = None,
     ) -> str:
         try:
-            workflow_path = workflow_for_output(settings, output_type)
+            workflow_path = pinned_workflow or workflow_for_output(settings, output_type)
         except (ComfyUIConnectionError, OSError, ValueError) as exc:
             return json.dumps({"ready": False, "detail": str(exc)})
         if workflow_path is None:
@@ -1588,7 +1598,9 @@ class StudioWindow(QMainWindow):
                             "detail": str(ffprobe["error"] or "FFprobe is unavailable."),
                         }
                     )
-            legacy_route = uses_legacy_workflow_route(settings, output_type)
+            legacy_route = pinned_workflow is None and uses_legacy_workflow_route(
+                settings, output_type
+            )
             if legacy_route and (
                 not settings.comfyui_positive_prompt_node_id
                 or not settings.comfyui_positive_prompt_input

@@ -13,8 +13,9 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QFileDialog,
-    QFormLayout,
+    QGridLayout,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QMessageBox,
@@ -43,12 +44,15 @@ from ai_production_pipeline_studio.director import (
 )
 from ai_production_pipeline_studio.integrations.comfyui import (
     ComfyUIConnectionError,
+    describe_render_settings,
     load_workflow_spec,
 )
 from ai_production_pipeline_studio.media import probe_media_file, validate_media_tool
 from ai_production_pipeline_studio.model_routing import (
+    WorkflowChoice,
     WorkflowOutput,
     uses_legacy_workflow_route,
+    workflow_choices,
     workflow_for_output,
 )
 from ai_production_pipeline_studio.qwen import create_qwen_shot_plan
@@ -70,8 +74,10 @@ class _QwenPlanWorker(QRunnable):
         model: str,
         timeout_seconds: float,
         api_key: str = "",
+        output_type: str = "video",
     ) -> None:
         super().__init__()
+        self.output_type = output_type
         self.plan = plan
         self.base_url = base_url
         self.model = model
@@ -87,6 +93,7 @@ class _QwenPlanWorker(QRunnable):
                 model=self.model,
                 timeout_seconds=self.timeout_seconds,
                 api_key=self.api_key,
+                output_type=self.output_type,
             )
         except Exception as exc:
             logger.exception("Local Qwen shot planning failed")
@@ -116,6 +123,9 @@ class DirectorPanel(QWidget):
         self._loaded_prompt: tuple[str, str, str, str] | None = None
         self._preflight_block: tuple[str, str, str] | None = None
         self._workflow_configured = False
+        self._pending_preflight: tuple[str, str, Path | None] | None = None
+        self._opened_takes: set[str] = set()
+        self._take_shot_key: tuple[str, str, str] | None = None
         self.action_registry = action_registry
         self._thread_pool = QThreadPool.globalInstance()
         self._qwen_worker: _QwenPlanWorker | None = None
@@ -124,7 +134,7 @@ class DirectorPanel(QWidget):
         self.brief.setPlaceholderText(
             "Describe the film, product, audience, tone and any required visual beats."
         )
-        self.brief.setMaximumHeight(100)
+        self.brief.setMaximumHeight(72)
         self.deliverable = QComboBox()
         self.deliverable.addItems(
             [
@@ -172,13 +182,28 @@ class DirectorPanel(QWidget):
             max(0, self.generation_output.findData(initial_output))
         )
 
-        brief_form = QFormLayout()
-        brief_form.addRow("Production brief", self.brief)
-        brief_form.addRow("Deliverable", self.deliverable)
-        brief_form.addRow("Target duration", self.duration)
-        brief_form.addRow("Frame rate", self.frame_rate)
-        brief_form.addRow("Resolution", self.resolution)
-        brief_form.addRow("Shot output", self.generation_output)
+        self.render_quality = QComboBox()
+        self.render_quality.setToolTip(
+            "Draft renders quickly to check the process; judge picture quality on Full."
+        )
+        brief_form = QGridLayout()
+        brief_form.addWidget(QLabel("Production brief"), 0, 0)
+        brief_form.addWidget(self.brief, 0, 1, 1, 5)
+        for index, (label, widget) in enumerate(
+            (
+                ("Deliverable", self.deliverable),
+                ("Target duration", self.duration),
+                ("Frame rate", self.frame_rate),
+                ("Resolution", self.resolution),
+                ("Shot output", self.generation_output),
+                ("Render quality", self.render_quality),
+            )
+        ):
+            row, column = divmod(index, 3)
+            brief_form.addWidget(QLabel(label), row + 1, column * 2)
+            brief_form.addWidget(widget, row + 1, column * 2 + 1)
+        for column in (1, 3, 5):
+            brief_form.setColumnStretch(column, 1)
 
         self.create_button = QPushButton("Create editable plan")
         self._wire_button(
@@ -250,7 +275,10 @@ class DirectorPanel(QWidget):
         self.shot_table.setHorizontalHeaderLabels(
             ["Shot", "Frames", "Duration", "Shot prompt", "Job state"]
         )
-        self.shot_table.horizontalHeader().setStretchLastSection(True)
+        header = self.shot_table.horizontalHeader()
+        for column in (0, 1, 2, 4):
+            header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         self.shot_table.setMinimumHeight(150)  # Keep several shots visible when scrolled.
         self.shot_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         if action_registry is None:
@@ -316,6 +344,54 @@ class DirectorPanel(QWidget):
             "Opens the validated final video without modifying it.",
             preconditions=("The Director plan has a validated final video.",),
         )
+        self.take_picker = QComboBox()
+        self.take_picker.setToolTip("Every take of the selected shot, oldest first.")
+        self.use_take_button = QPushButton("Use this take")
+        self._wire_button(
+            self.use_take_button,
+            "director.use_take",
+            "Use the selected earlier take",
+            self._use_selected_take,
+            "tests/test_review_loop.py::test_an_earlier_take_can_be_made_current",
+            "Makes an earlier completed take current; the final video must be reassembled.",
+            preconditions=("An earlier completed take of the selected shot is chosen.",),
+        )
+        self.use_take_button.setEnabled(False)
+        take_row = QHBoxLayout()
+        take_row.addWidget(QLabel("Takes"))
+        take_row.addWidget(self.take_picker, 1)
+        take_row.addWidget(self.use_take_button)
+        if action_registry is None:
+            self.take_picker.currentIndexChanged.connect(self._update_take_buttons)
+            self.render_quality.currentIndexChanged.connect(self._change_quality)
+        else:
+            for action_id, widget, title, handler, result in (
+                (
+                    "director.input.take",
+                    self.take_picker,
+                    "Choose a take",
+                    self._record_take,
+                    "Selects which take the open and use buttons apply to.",
+                ),
+                (
+                    "director.input.render_quality",
+                    self.render_quality,
+                    "Select render quality",
+                    self._record_quality,
+                    "Selects the workflow used for the next approval or regeneration.",
+                ),
+            ):
+                register_input(
+                    action_registry,
+                    widget,
+                    action_id=action_id,
+                    title=title,
+                    surface="AI Director",
+                    handler=handler,
+                    signal=widget.currentIndexChanged,
+                    test_id="tests/test_review_loop.py::test_quality_choice_is_pinned_to_the_queued_tasks",
+                    expected_result=result,
+                )
         self.soundtrack_path = QLineEdit()
         self.soundtrack_path.setReadOnly(True)
         self.soundtrack_path.setPlaceholderText("Optional music file (AAC, MP3, WAV, or other FFmpeg audio)")
@@ -345,18 +421,36 @@ class DirectorPanel(QWidget):
         self.plan_details = QPlainTextEdit()
         self.plan_details.setReadOnly(True)
         self.plan_details.setPlaceholderText("Validated plan JSON and provenance appear here.")
+        self.plan_details.setVisible(False)  # Hidden by default to keep shot controls on screen.
+        self.show_details = QCheckBox("Show plan JSON")
+        if action_registry is None:
+            self.show_details.toggled.connect(self.plan_details.setVisible)
+        else:
+            register_input(
+                action_registry,
+                self.show_details,
+                action_id="director.input.show_plan_json",
+                title="Show plan JSON",
+                surface="AI Director",
+                handler=self._toggle_details,
+                signal=self.show_details.toggled,
+                test_id="tests/test_review_loop.py::test_plan_json_is_shown_on_request",
+                expected_result="Shows or hides the validated plan JSON.",
+            )
         detail_splitter = QSplitter(Qt.Orientation.Vertical)
         shot_panel = QWidget()
         shot_layout = QVBoxLayout(shot_panel)
         shot_layout.addWidget(self.shot_table, 1)
         shot_layout.addWidget(self.prompt_editor)
         shot_layout.addWidget(self.negative_prompt_editor)
+        shot_layout.addLayout(take_row)
         shot_layout.addLayout(soundtrack_row)
         shot_actions = QHBoxLayout()
         shot_actions.addWidget(self.save_prompt_button)
         shot_actions.addWidget(self.regenerate_button)
         shot_actions.addWidget(self.open_output_button)
         shot_actions.addWidget(self.open_final_button)
+        shot_actions.addWidget(self.show_details)
         shot_layout.addLayout(shot_actions)
         detail_splitter.addWidget(shot_panel)
         detail_splitter.addWidget(self.plan_details)
@@ -491,11 +585,69 @@ class DirectorPanel(QWidget):
         self._select_shot(self.shot_table.currentRow(), self.shot_table.currentColumn(), -1, -1)
         return self._selected_shot_id or ""
 
+    def _toggle_details(self) -> str:
+        self.plan_details.setVisible(self.show_details.isChecked())
+        return str(self.show_details.isChecked())
+
+    def _record_take(self) -> str:
+        self._update_take_buttons()
+        return self.take_picker.currentText()
+
+    def _record_quality(self) -> str:
+        self._change_quality()
+        return self.render_quality.currentText()
+
+    def _change_quality(self, _index: int = -1) -> None:
+        self._preflight_block = None
+        self.refresh_current_plan()  # Also restores button states for a queued plan.
+
+    def _choices(self, output_type: WorkflowOutput) -> list[WorkflowChoice]:
+        try:
+            return workflow_choices(self.settings_provider(), output_type)
+        except (ComfyUIConnectionError, OSError, ValueError):
+            return []  # The caller reports why the configured workflow is unusable.
+
+    def _populate_quality(self, output_type: WorkflowOutput) -> None:
+        choices = self._choices(output_type)
+        wanted = [(choice.label, str(choice.path)) for choice in choices]
+        shown = [
+            (self.render_quality.itemText(index), self.render_quality.itemData(index))
+            for index in range(self.render_quality.count())
+        ]
+        if wanted == shown:
+            return
+        previous = self.render_quality.currentData()
+        self.render_quality.blockSignals(True)
+        self.render_quality.clear()
+        for label, path in wanted:
+            self.render_quality.addItem(label, path)
+        self.render_quality.setCurrentIndex(max(0, self.render_quality.findData(previous)))
+        self.render_quality.blockSignals(False)
+        self.render_quality.setEnabled(len(wanted) > 1)
+
+    def _resolve_workflow(
+        self, output_type: WorkflowOutput
+    ) -> tuple[Path | None, Path | None, str | None]:
+        """Return the workflow to use, the path to pin on tasks, and its description."""
+        choices = self._choices(output_type)
+        if not choices:
+            return workflow_for_output(self.settings_provider(), output_type), None, None
+        choice = choices[0]
+        if output_type == self._selected_output_type():
+            selected = self.render_quality.currentData()
+            choice = next((item for item in choices if str(item.path) == selected), choice)
+        return choice.path, choice.path if choice.quality else None, choice.label
+
+    def pending_workflow(self) -> Path | None:
+        """The pinned workflow of the preflight that is currently being requested."""
+        return self._pending_preflight[2] if self._pending_preflight else None
+
     def refresh_dependency_status(self) -> None:
         settings = self.settings_provider()
         output_type = self._selected_output_type()
+        self._populate_quality(output_type)
         try:
-            workflow = workflow_for_output(settings, output_type)
+            workflow = self._resolve_workflow(output_type)[0]
         except (ComfyUIConnectionError, OSError, ValueError) as exc:
             workflow = None
             detail = f"Shot generation is blocked: {exc}"
@@ -583,6 +735,7 @@ class DirectorPanel(QWidget):
             width=width,
             height=height,
             deliverable=self.deliverable.currentText(),
+            output_type=self._selected_output_type(),
         )
         output_type = self._selected_output_type()
         requirement_name = (
@@ -658,6 +811,7 @@ class DirectorPanel(QWidget):
             settings.qwen_model,
             settings.qwen_timeout_seconds,
             settings.qwen_api_key,
+            self._selected_output_type(),
         )
         self._qwen_worker = worker
         worker.signals.completed.connect(self._complete_qwen_plan)
@@ -721,6 +875,7 @@ class DirectorPanel(QWidget):
             self._loaded_prompt = None
             self.save_prompt_button.setEnabled(False)
             self.regenerate_button.setEnabled(False)
+            self._clear_takes()
             self.soundtrack_path.clear()
             self.select_soundtrack_button.setEnabled(False)
             self.clear_soundtrack_button.setEnabled(False)
@@ -750,12 +905,7 @@ class DirectorPanel(QWidget):
                 f"{shot.start_frame}–{shot.end_frame - 1}",
                 f"{shot.duration_frames} frames ({start}–{end})",
                 shot.prompt.splitlines()[0],
-                shot.status.value
-                + (
-                    f" (take {len(shot.previous_task_ids) + 1})"
-                    if shot.previous_task_ids
-                    else ""
-                ),
+                self._shot_state_text(shot),
             )
             for column, value in enumerate(values):
                 item = QTableWidgetItem(value)
@@ -775,6 +925,8 @@ class DirectorPanel(QWidget):
             self.save_prompt_button.setEnabled(False)
             self.regenerate_button.setEnabled(False)
             self.open_output_button.setEnabled(False)
+        if not plan.shots:
+            self._clear_takes()
         if plan.final_video_path is not None:
             final_video = Path(plan.final_video_path)
             self.open_final_button.setEnabled(final_video.is_file())
@@ -803,11 +955,6 @@ class DirectorPanel(QWidget):
             soundtrack_editable and plan.soundtrack_path is not None
         )
         self.save_prompt_button.setEnabled(_is_editable(plan) and bool(plan.shots))
-        self.open_output_button.setEnabled(
-            bool(plan.shots and plan.shots[self.shot_table.currentRow()].generated_assets)
-            if 0 <= self.shot_table.currentRow() < len(plan.shots)
-            else False
-        )
         settings = self.settings_provider()
         output_type = self._selected_output_type()
         try:
@@ -853,15 +1000,120 @@ class DirectorPanel(QWidget):
             self.negative_prompt_editor.setText(shot.negative_prompt)
             self.negative_prompt_editor.setCursorPosition(0)
             self._loaded_prompt = loaded
-        self.open_output_button.setEnabled(
-            bool(shot.generated_assets)
-            and all(Path(asset).is_file() for asset in shot.generated_assets)
-        )
+        self._populate_takes(plan, shot)
         blocker = self._regeneration_blocker(plan, shot)
         self.regenerate_button.setEnabled(blocker is None)
         self.regenerate_button.setToolTip(
             blocker or "Render only this shot again with a new seed; earlier files are kept."
         )
+
+    def _takes(self, shot: ShotPlan) -> list[ProductionTask]:
+        """Every take of a shot in the order it was created."""
+        ids = [*shot.previous_task_ids, *([shot.task_id] if shot.task_id else [])]
+        tasks = [task for task in map(self.store.get_task, ids) if task is not None]
+        return sorted(tasks, key=lambda task: task.created_at)
+
+    def _shot_state_text(self, shot: ShotPlan) -> str:
+        text = shot.status.value
+        if shot.previous_task_ids:
+            ids = [task.task_id for task in self._takes(shot)]
+            if shot.task_id in ids:
+                text += f" (take {ids.index(shot.task_id) + 1} of {len(ids)})"
+        if shot.quality_warnings:
+            text += f" — check: {', '.join(shot.quality_warnings)}"
+        return text
+
+    def _clear_takes(self) -> None:
+        self._take_shot_key = None
+        self.take_picker.blockSignals(True)
+        self.take_picker.clear()
+        self.take_picker.blockSignals(False)
+        self._update_take_buttons()
+
+    def _populate_takes(self, plan: ProductionPlan, shot: ShotPlan) -> None:
+        key = (plan.plan_id, shot.shot_id, shot.task_id or "")
+        # Keep the chosen take across refreshes of the same shot.
+        wanted = self.take_picker.currentData() if self._take_shot_key == key else shot.task_id
+        self._take_shot_key = key
+        self.take_picker.blockSignals(True)
+        self.take_picker.clear()
+        for number, task in enumerate(self._takes(shot), start=1):
+            details = [task.render_profile, task.status.value, ", ".join(task.quality_warnings)]
+            label = " — ".join([f"Take {number}", *filter(None, details)])
+            if task.task_id == shot.task_id:
+                label += " (current)"
+            self.take_picker.addItem(label, task.task_id)
+        self.take_picker.setCurrentIndex(max(0, self.take_picker.findData(wanted)))
+        self.take_picker.blockSignals(False)
+        self._update_take_buttons()
+
+    def _selected_take(self) -> tuple[ProductionPlan, ShotPlan, ProductionTask] | None:
+        if self.current_plan_id is None or self._selected_shot_id is None:
+            return None
+        plan = self.store.get_director_plan(self.current_plan_id)
+        if plan is None:
+            return None
+        shot = next((s for s in plan.shots if s.shot_id == self._selected_shot_id), None)
+        task_id = self.take_picker.currentData()
+        task = self.store.get_task(task_id) if task_id else None
+        if shot is None or task is None:
+            return None
+        return plan, shot, task
+
+    def _update_take_buttons(self, _index: int = -1) -> None:
+        selected = self._selected_take()
+        if selected is None:
+            self.open_output_button.setEnabled(self._shot_has_recorded_output())
+            self.use_take_button.setEnabled(False)
+            return
+        plan, shot, task = selected
+        available = bool(task.output_artifacts) and all(
+            path.is_file() for path in task.output_artifacts
+        )
+        self.open_output_button.setEnabled(available)
+        self.use_take_button.setEnabled(
+            available
+            and task.task_id != shot.task_id
+            and task.status is TaskStatus.COMPLETED
+            and self._regeneration_blocker(plan, shot) is None
+        )
+
+    def _shot_has_recorded_output(self) -> bool:
+        """Cover shots whose outputs are recorded without a task in this database."""
+        if self.current_plan_id is None or self._selected_shot_id is None:
+            return False
+        plan = self.store.get_director_plan(self.current_plan_id)
+        shots = plan.shots if plan else []
+        return any(
+            shot.shot_id == self._selected_shot_id
+            and bool(shot.generated_assets)
+            and all(Path(asset).is_file() for asset in shot.generated_assets)
+            for shot in shots
+        )
+
+    def _use_selected_take(self) -> None:
+        selected = self._selected_take()
+        if selected is None:
+            return
+        plan, shot, task = selected
+        answer = QMessageBox.question(
+            self,
+            "Use this take",
+            f"Make the selected take current for '{shot.title}'?\n\n"
+            "The shot prompt changes to the one used for that take. No files are deleted; "
+            "the final video must be assembled again.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self.store.select_director_take(plan.plan_id, shot.shot_id, task.task_id)
+        except (sqlite3.Error, KeyError, ValueError, ValidationError) as exc:
+            QMessageBox.warning(self, "Cannot use this take", str(exc))
+            return
+        self.wake_engine()
+        self.refresh_plan_picker(select_plan_id=plan.plan_id)
 
     def _regeneration_blocker(self, plan: ProductionPlan, shot: ShotPlan) -> str | None:
         finished = {TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED}
@@ -894,7 +1146,7 @@ class DirectorPanel(QWidget):
                 raise ValueError("A shot prompt cannot be empty.")
             job = next(item for item in plan.generation_jobs if item.shot_id == shot_id)
             output_type: WorkflowOutput = "video" if job.task == "video_clip" else "image"
-            workflow = workflow_for_output(self.settings_provider(), output_type)
+            workflow, pinned, label = self._resolve_workflow(output_type)
             if workflow is None or not workflow.is_file():
                 raise ValueError(f"Configure a ComfyUI {output_type} workflow first.")
             spec = load_workflow_spec(workflow)
@@ -910,7 +1162,8 @@ class DirectorPanel(QWidget):
         answer = QMessageBox.question(
             self,
             "Regenerate shot",
-            f"Render a new take of '{shot.title}' using:\n{workflow}\n\n"
+            f"Render a new take of '{shot.title}' using:\n{workflow}\n"
+            f"Render settings: {label or describe_render_settings(spec)}\n\n"
             "Earlier takes and final videos stay on disk. The final video must be "
             "assembled again afterwards. Continue?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
@@ -918,7 +1171,15 @@ class DirectorPanel(QWidget):
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
-        task = _shot_task(plan, shot, output_type, prompt, negative or None)
+        task = _shot_task(
+            plan,
+            shot,
+            output_type,
+            prompt,
+            negative or None,
+            pinned,
+            label or describe_render_settings(spec),
+        )
         try:
             self.store.regenerate_director_shot(plan.plan_id, shot_id, task)
         except (sqlite3.Error, KeyError, ValueError, ValidationError) as exc:
@@ -1047,10 +1308,9 @@ class DirectorPanel(QWidget):
         if self.current_plan_id is None:
             QMessageBox.information(self, "Select a plan", "Create or select a plan first.")
             return
-        settings = self.settings_provider()
         try:
             output_type = self._selected_output_type()
-            workflow = workflow_for_output(settings, output_type)
+            workflow, pinned, _label = self._resolve_workflow(output_type)
             if workflow is None or not workflow.is_file():
                 raise ValueError("A valid local ComfyUI shot workflow file is required.")
             spec = load_workflow_spec(workflow)
@@ -1065,6 +1325,7 @@ class DirectorPanel(QWidget):
         self.approve_button.setEnabled(False)
         output_name = "video clips" if spec.output_type == "video" else "storyboard images"
         self.approve_button.setText(f"Checking ComfyUI {output_name} workflow…")
+        self._pending_preflight = (self.current_plan_id, output_type, pinned)
         self.preflight_requested.emit(self.current_plan_id, output_type)
 
     def complete_preflight(
@@ -1082,11 +1343,17 @@ class DirectorPanel(QWidget):
         if plan is None:
             QMessageBox.warning(self, "Plan unavailable", "The selected plan no longer exists.")
             return
-        settings = self.settings_provider()
         if output_type is None:
             output_type = self._selected_output_type()
+        pending, self._pending_preflight = self._pending_preflight, None
         try:
-            workflow = workflow_for_output(settings, output_type)
+            workflow, pinned, label = self._resolve_workflow(output_type)
+            checked = pending if pending and pending[:2] == (plan_id, output_type) else None
+            if checked is not None and checked[2] != pinned:
+                # Queue exactly what was checked, even if the selection changed since.
+                pinned = checked[2]
+                workflow = pinned or workflow_for_output(self.settings_provider(), output_type)
+                label = None
             if workflow is None or not workflow.is_file():
                 raise ValueError("A valid local ComfyUI shot workflow file is required.")
             spec = load_workflow_spec(workflow)
@@ -1135,6 +1402,7 @@ class DirectorPanel(QWidget):
             "Approve local ComfyUI shot generation",
             f"Queue {len(plan.shots)} local ComfyUI {output_type}-generation jobs using:\n"
             f"{workflow}\n\n"
+            f"Render settings: {label or describe_render_settings(spec)}\n\n"
             f"ComfyUI preflight: {detail}\n\n"
             + (
                 "This queues one video clip per planned shot and verifies its frame count "
@@ -1158,6 +1426,8 @@ class DirectorPanel(QWidget):
                 output_type,
                 shot.prompt,
                 negative if spec.negative_prompt is not None else None,
+                pinned,
+                label or describe_render_settings(spec),
             )
             tasks.append(task)
             shot_task_ids[shot.shot_id] = task.task_id
@@ -1167,6 +1437,7 @@ class DirectorPanel(QWidget):
                 update={
                     "status": ShotStatus.QUEUED,
                     "task_id": shot_task_ids[shot.shot_id],
+                    "render_profile": label or describe_render_settings(spec),
                 }
             )
             for shot in plan.shots
@@ -1248,6 +1519,9 @@ class DirectorPanel(QWidget):
                     update={
                         "status": shot_status,
                         "generated_assets": [str(path) for path in task.output_artifacts],
+                        "seed": task.seed,
+                        "render_profile": task.render_profile or shot.render_profile,
+                        "quality_warnings": list(task.quality_warnings),
                     }
                 )
             )
@@ -1312,29 +1586,42 @@ class DirectorPanel(QWidget):
                 self.plan_summary.setText(f"Could not persist shot-generation status: {exc}")
         return updated_plan
 
-    def _open_shot_output(self, row: int, _column: int) -> None:
+    def _open_shot_output(
+        self, row: int, _column: int, take: ProductionTask | None = None
+    ) -> None:
         if self.current_plan_id is None:
             return
         plan = self.store.get_director_plan(self.current_plan_id)
-        if plan is None or row >= len(plan.shots):
+        if plan is None or not 0 <= row < len(plan.shots):
             return
         shot = plan.shots[row]
-        if not shot.generated_assets:
+        assets = (
+            [str(path) for path in take.output_artifacts] if take else shot.generated_assets
+        )
+        task_id = take.task_id if take else shot.task_id
+        if not assets:
             QMessageBox.information(
                 self,
                 "No shot output yet",
                 "This shot has no verified generated output to open.",
             )
             return
-        output = Path(shot.generated_assets[0])
+        output = Path(assets[0])
         if not output.is_file():
             QMessageBox.warning(self, "Shot output is missing", f"The recorded output no longer exists: {output}")
             return
         if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(output))):
             QMessageBox.warning(self, "Could not open shot output", str(output))
+        elif task_id:
+            self._opened_takes.add(task_id)
 
     def _open_selected_shot_output(self) -> None:
-        self._open_shot_output(self.shot_table.currentRow(), self.shot_table.currentColumn())
+        selected = self._selected_take()
+        self._open_shot_output(
+            self.shot_table.currentRow(),
+            self.shot_table.currentColumn(),
+            selected[2] if selected else None,
+        )
 
     def _queue_assembly(self) -> None:
         if self.current_plan_id is None:
@@ -1398,8 +1685,20 @@ class DirectorPanel(QWidget):
             f"Visually inspect all {len(plan.shots)} generated shot outputs before assembly. "
             "Open each shot from the shot table and confirm the images/clips are acceptable."
         )
+        notes = [
+            f"Check {shot.title}: {', '.join(shot.quality_warnings)}."
+            for shot in plan.shots
+            if shot.quality_warnings
+        ]
+        unopened = [
+            str(shot.order) for shot in plan.shots if shot.task_id not in self._opened_takes
+        ]
+        if unopened:
+            notes.append(f"Not opened since the app started: shot {', '.join(unopened)}.")
         confirmation.setInformativeText(
-            f"Then assemble a {'soundtracked' if soundtrack is not None else 'silent'} "
+            "".join(f"{note}\n" for note in notes)
+            + ("\n" if notes else "")
+            + f"Then assemble a {'soundtracked' if soundtrack is not None else 'silent'} "
             f"{plan.target_duration_seconds:g}-second H.264 MP4 at {plan.resolution} and "
             f"{plan.target_frame_rate} fps. "
             + (
@@ -1484,6 +1783,8 @@ def _shot_task(
     output_type: WorkflowOutput,
     prompt: str,
     negative_prompt: str | None,
+    workflow_file: Path | None = None,
+    render_profile: str | None = None,
 ) -> ProductionTask:
     """Build the generation task for one take of one shot."""
     is_video = output_type == "video"
@@ -1500,6 +1801,8 @@ def _shot_task(
         expected_frame_count=shot.duration_frames if is_video else None,
         expected_frame_rate_numerator=plan.frame_rate_numerator if is_video else None,
         expected_frame_rate_denominator=plan.frame_rate_denominator if is_video else None,
+        workflow_file=workflow_file,
+        render_profile=render_profile,
     )
 
 

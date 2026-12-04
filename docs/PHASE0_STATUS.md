@@ -29,34 +29,41 @@ Regression tests are in `tests/test_phase0_regressions.py` and
 - Legacy Tkinter app could not render on Blender 5.2.
 - Unreadable settings file now shows a message instead of failing silently.
 
+## Shot review loop (2026-12-04)
+
+Single-shot regeneration, draft/full quality choice, splitting of video beats
+longer than five seconds, clearer video prompts, take history with "Use this
+take", picture warnings, automatic resume after a ComfyUI outage, tolerance of
+slow status polls, recorded seeds and a more compact Director layout are in place
+(see `AI_DIRECTOR.md`). Tests are in `tests/test_review_loop.py`.
+
+Verified with automated tests and an off-screen screenshot. These changes have not
+yet been run against live ComfyUI or Qwen, or clicked through by hand. Picture
+warning thresholds were set from about twenty earlier local renders.
+
 ## Open, in suggested order
 
-Done since the first commit: single-shot regeneration with a negative-prompt field
-(see `AI_DIRECTOR.md`), and a scrollable Director panel, which lowered the window
-minimum from 1374x1017 to about 1130x735.
-
-1. Cap or split long shots; the planner can request 9 s or more in one generation.
-2. Choose draft or full quality in the Director.
-3. Basic planner writes "Storyboard still" into video prompts.
-4. Tasks waiting for ComfyUI never resume; one slow status poll fails a job.
-5. Automated clip quality checks. Mean brightness alone is not enough: a good
-   low-key shot measured as dark as unusable ones.
-6. Titles, end card, transitions, voiceover, subtitles.
-7. No in-app browser for earlier takes or earlier final videos.
-8. Graph: blur and grade are far too slow for full-size images; grade can crash with
+1. Live check of the shot review loop, then a 30 s ad made only with the app.
+2. Titles, end card, transitions, voiceover, subtitles.
+3. Continuity between split shots (for example, start from the previous last frame).
+4. Picture checks do not detect blur, murky pictures or wrong subject matter.
+5. The Director panel still scrolls on a 1920x1080 screen.
+6. Saving "Configure paths" moves a legacy workflow setting to the video or image
+   field without saying so.
+7. Graph: blur and grade are far too slow for full-size images; grade can crash with
    negative brightness plus gamma; Write Video exports a single frame and overwrites.
-9. Recovery skips tasks older than the newest 1000.
-10. Qwen API key is stored in plain text.
-11. Older lint findings, formatting, partly stale or corrupted files in `docs/`,
+8. Recovery skips tasks older than the newest 1000.
+9. Qwen API key is stored in plain text.
+10. Older lint findings, formatting, partly stale or corrupted files in `docs/`,
     `pytest` and `setuptools` advisories.
-12. Qwen-Image diffusion model and text encoder are not installed.
-13. The campaign script is located relative to the source tree, which blocks packaging.
+11. Qwen-Image diffusion model and text encoder are not installed.
+12. The campaign script is located relative to the source tree, which blocks packaging.
 
 ## Generation quality evidence (RTX 3090, Wan2.2 TI2V 5B, 5-second shots)
 
 | Profile | Time | Observation |
 |---|---|---|
-| Draft 640x352, 8 steps | about 1 min | Sampled frames unusable (blurred or near black) |
+| Draft 640x352, 8 steps | about 1 min | Sampled frames unusable (blurred, near black or washed out) |
 | Full 1280x704, 20 steps | about 14 min | One dark-prompt shot was recognisable and on brief |
 
 Only one full-quality shot was completed. Consistency across shots and the

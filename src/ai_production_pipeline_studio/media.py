@@ -9,6 +9,7 @@ import threading
 import time
 import uuid
 from collections.abc import Sequence
+from itertools import pairwise
 from pathlib import Path
 from typing import Any, TypeGuard, cast
 
@@ -309,6 +310,60 @@ def generate_video_thumbnail(
         frame_index=frame_index,
         ffmpeg_executable=ffmpeg_executable,
     )
+
+
+_SAMPLE_WIDTH, _SAMPLE_HEIGHT = 160, 90
+
+
+def inspect_clip_picture(
+    path: str | Path,
+    *,
+    ffmpeg_executable: str | Path | None = None,
+    timeout_seconds: float = 120.0,
+) -> list[str]:
+    """Return warnings for clearly broken pictures, measured on every eighth frame.
+
+    Only blank, near-white, near-black and motionless clips are detected. Blur and
+    wrong subject matter are not, so an empty result does not mean a shot is good.
+    Darkness alone is not flagged because good low-key shots are mostly dark.
+    """
+    ffmpeg = find_media_executable("ffmpeg", ffmpeg_executable)
+    if ffmpeg is None:
+        raise RuntimeError("FFmpeg was not found; the clip picture could not be checked.")
+    completed = subprocess.run(
+        [
+            str(ffmpeg), "-v", "error", "-i", str(path), "-an",
+            "-vf", f"select='not(mod(n,8))',scale={_SAMPLE_WIDTH}:{_SAMPLE_HEIGHT},format=gray",
+            "-fps_mode", "vfr", "-f", "rawvideo", "-",
+        ],
+        capture_output=True,
+        check=False,
+        timeout=timeout_seconds,
+    )
+    size = _SAMPLE_WIDTH * _SAMPLE_HEIGHT
+    data = completed.stdout
+    if completed.returncode != 0 or len(data) < size:
+        detail = completed.stderr.decode(errors="replace").strip()
+        raise RuntimeError(f"Could not sample frames from {path}: {detail[-1000:]}")
+    frames = [data[start : start + size] for start in range(0, len(data) - size + 1, size)]
+    ordered = sorted(b"".join(frames))
+    low, median, high = (ordered[int((len(ordered) - 1) * q)] for q in (0.02, 0.5, 0.98))
+
+    warnings = []
+    if high < 20:
+        warnings.append("nearly black")
+    elif low >= 200 and high - low <= 40:
+        warnings.append("nearly blank white")
+    elif median >= 230:
+        warnings.append("mostly near-white")
+    if len(frames) > 1:
+        change = max(
+            sum(abs(a - b) for a, b in zip(first, second)) / size
+            for first, second in pairwise(frames)
+        )
+        if change < 0.02:
+            warnings.append("no visible motion")
+    return warnings
 
 
 def build_ffmpeg_export_command(
