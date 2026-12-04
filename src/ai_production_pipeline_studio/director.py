@@ -122,7 +122,13 @@ class SubtitleCue(BaseModel):
 
     start_frame: int = Field(ge=0)
     end_frame: int = Field(gt=0)
-    text: str
+    text: str = Field(min_length=1, max_length=300)
+
+    @model_validator(mode="after")
+    def frame_range_must_be_positive(self) -> SubtitleCue:
+        if self.end_frame <= self.start_frame:
+            raise ValueError("A subtitle must end after it starts.")
+        return self
 
 
 TitlePosition = Literal["bottom", "center", "top"]
@@ -251,7 +257,9 @@ class ProductionPlan(BaseModel):
     soundtrack_path: str | None = None
     voiceover_segments: list[VoiceoverSegment] = Field(default_factory=list)
     music_and_sfx: list[MusicAndSfxCue] = Field(default_factory=list)
-    subtitles: list[SubtitleCue] = Field(default_factory=list)
+    subtitles: list[SubtitleCue] = Field(default_factory=list, max_length=500)
+    # Subtitles are always saved as an .srt file; this also draws them on the picture.
+    burn_in_subtitles: bool = True
     titles: list[TitleCue] = Field(default_factory=list, max_length=50)
     end_card: EndCard | None = None
     transition: TransitionStyle = "cut"
@@ -286,6 +294,27 @@ class ProductionPlan(BaseModel):
                 raise ValueError(
                     f"Titles {first.text!r} and {second.text!r} share a position and a time."
                 )
+        return self
+
+    @model_validator(mode="after")
+    def validate_subtitles(self) -> ProductionPlan:
+        ordered = sorted(self.subtitles, key=lambda cue: cue.start_frame)
+        for cue in ordered:
+            if cue.end_frame > self.target_total_frames:
+                raise ValueError(f"Subtitle {cue.text!r} ends after the video does.")
+        for first, second in pairwise(ordered):
+            if second.start_frame < first.end_frame:
+                raise ValueError(f"Subtitles {first.text!r} and {second.text!r} overlap.")
+        if self.burn_in_subtitles:
+            for title in self.titles:
+                if title.position != "bottom":
+                    continue
+                for cue in ordered:
+                    if cue.start_frame < title.end_frame and title.start_frame < cue.end_frame:
+                        raise ValueError(
+                            f"Subtitle {cue.text!r} and bottom title {title.text!r} are on "
+                            "screen together. Start the title line with top: or center:."
+                        )
         return self
 
     @model_validator(mode="after")

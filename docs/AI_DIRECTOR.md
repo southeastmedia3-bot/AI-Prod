@@ -101,9 +101,9 @@ lists shots whose current take has not been opened since the app started.
 earlier completed take current again, restores its prompt, and requires the final
 video to be assembled again. **Show plan JSON** reveals the full plan.
 
-## Titles, transitions and end card
+## Titles, subtitles, transitions and end card
 
-**Titles and transitions…** edits what is added during final assembly. No shot is
+**Titles, subtitles, transitions…** edits what is added during final assembly. No shot is
 rendered again. Enter one title per line with its time in seconds:
 
 ```text
@@ -113,6 +113,13 @@ top: Forty hours of battery (9-13s)
 
 Titles sit at the bottom unless a line starts with `top:` or `center:`. Long text
 wraps, and titles fade in and out. Two titles cannot share a position and a time.
+
+Subtitles use the same line form, or **Import .srt file…** reads a UTF-8 SubRip
+file (line breaks inside a cue become spaces and styling is removed). Subtitles
+cannot overlap each other or, when drawn, a bottom title. An `.srt` file is saved
+on every assembly: beside the video when subtitles are not drawn, or in a
+`captions` folder when they are, so that players do not show them twice. A plan
+holds up to 500 cues. Long lists need FFmpeg 7 or newer.
 
 The end card has a headline and an optional second line. It covers the last
 seconds of the timeline over heavily dimmed footage, so the video length does not
@@ -275,8 +282,9 @@ nested widget-value object from a UI workflow is not the API prompt shape.
   installed model files and any required custom nodes. The preflight validates
   declared prompt/frame-count/frame-rate mappings and available nodes, but does
   not inspect model licenses or guarantee hardware fit.
-- The video is silent unless a soundtrack is selected. Voiceover, separate sound
-  effects and subtitles are not added to the export.
+- The video is silent unless a soundtrack is selected. Voiceover and separate
+  sound effects are not added to the export. Subtitles are typed or imported;
+  they are not generated from speech.
 - Production-quality generation still needs a real per-shot run of the
   headphones brief; the synthetic-clip and mocked tests do not establish visual
   quality, consistency between shots or prompt adherence.

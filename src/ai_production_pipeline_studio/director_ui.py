@@ -417,11 +417,11 @@ class DirectorPanel(QWidget):
             "tests/test_director_ui.py::test_soundtrack_selection_is_persisted",
             "Removes the selected optional audio source from the plan.",
         )
-        self.titles_button = QPushButton("Titles and transitions…")
+        self.titles_button = QPushButton("Titles, subtitles, transitions…")
         self._wire_button(
             self.titles_button,
             "director.edit_titles",
-            "Edit titles, transitions and end card",
+            "Edit titles, subtitles, transitions and end card",
             self._edit_titles,
             "tests/test_titles.py::test_saving_titles_after_assembly_allows_a_new_final_video",
             "Saves finishing settings for assembly; an existing final video must be rebuilt.",
@@ -1739,7 +1739,9 @@ class DirectorPanel(QWidget):
                     f"The selected media contains no audio stream: {soundtrack}",
                 )
                 return
-        if plan.titles or plan.end_card is not None:
+        if plan.titles or plan.end_card is not None or (
+            plan.subtitles and plan.burn_in_subtitles
+        ):
             try:
                 find_title_font()
             except FileNotFoundError as exc:
@@ -1891,6 +1893,7 @@ def _is_editable(plan: ProductionPlan) -> bool:
 def _has_finishing(plan: ProductionPlan) -> bool:
     return (
         bool(plan.titles)
+        or bool(plan.subtitles)
         or plan.end_card is not None
         or plan.transition != "cut"
         or plan.fade_in_and_out
@@ -1916,6 +1919,9 @@ def _describe_finishing(plan: ProductionPlan) -> str:
         parts.append(f"{name} of {length} s between shots")
     if plan.fade_in_and_out:
         parts.append(f"{length} s fade in and out")
+    if plan.subtitles:
+        where = "drawn on the picture" if plan.burn_in_subtitles else "as an .srt file only"
+        parts.append(f"{len(plan.subtitles)} subtitle(s) {where}")
     return "; ".join(parts)
 
 

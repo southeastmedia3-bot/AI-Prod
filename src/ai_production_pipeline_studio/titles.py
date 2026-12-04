@@ -1,4 +1,4 @@
-"""Draw Director titles, end cards and logos onto the assembled timeline with FFmpeg."""
+"""Draw Director titles, subtitles, end cards and logos onto the timeline with FFmpeg."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import textwrap
 from collections.abc import Sequence
 from pathlib import Path
 
-from ai_production_pipeline_studio.director import EndCard, TitleCue
+from ai_production_pipeline_studio.director import EndCard, SubtitleCue, TitleCue
 
 _FADE_SECONDS = 0.25
 
@@ -49,6 +49,7 @@ def build_title_filters(
     input_label: str,
     output_label: str,
     logo_input: int | None = None,
+    subtitles: Sequence[SubtitleCue] = (),
 ) -> list[str]:
     """Write the font and text files, and return the filter-graph parts that draw them.
 
@@ -92,6 +93,16 @@ def build_title_filters(
         for index, line in enumerate(lines):
             draw(line, size, top + step * index + size, title.start_frame, title.end_frame, alpha)
 
+    def draw_subtitles() -> None:
+        size = max(10, round(base * 0.045))
+        step = round(size * 1.3)
+        for cue in subtitles:
+            lines = _wrap(cue.text, size, width)
+            top = round(height * 0.94) - step * len(lines)
+            for index, line in enumerate(lines):
+                # Subtitles appear and disappear without fading.
+                draw(line, size, top + step * index + size, cue.start_frame, cue.end_frame, "1")
+
     if end_card is not None:
         start = total_frames - end_card.duration_frames
         filters.append(
@@ -114,6 +125,7 @@ def build_title_filters(
             top += round(size * 1.4)
 
         if logo_input is not None:
+            draw_subtitles()  # After the dimming, so the card does not darken them.
             return [
                 f"[{input_label}]{','.join(filters)}[lettered]",
                 (
@@ -127,4 +139,5 @@ def build_title_filters(
                 ),
             ]
 
+    draw_subtitles()
     return [f"[{input_label}]{','.join(filters)}[{output_label}]"]

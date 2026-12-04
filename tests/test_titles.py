@@ -253,6 +253,39 @@ def test_saving_titles_after_assembly_allows_a_new_final_video(
     assert warnings == []
 
 
+@needs_ffmpeg
+@pytest.mark.parametrize("burn_in", [False, True])
+def test_assembly_saves_an_srt_file_and_draws_only_when_asked(
+    warnings, tmp_path, monkeypatch, burn_in
+) -> None:
+    panel, store, settings = _panel(tmp_path)
+    _complete_shots(panel, tmp_path)
+
+    def fill(dialog):
+        dialog.subtitle_lines.setPlainText("Quiet, all day. (0-2s)")
+        dialog.burn_in.setChecked(burn_in)
+        dialog.accept()
+        return dialog.result()
+
+    monkeypatch.setattr(TitlesDialog, "exec", fill)
+    panel.titles_button.click()
+
+    final, notes = _assemble(panel, store, settings, monkeypatch)
+
+    beside = final.with_suffix(".srt")
+    in_folder = final.parent / "captions" / beside.name
+    saved, absent = (in_folder, beside) if burn_in else (beside, in_folder)
+    assert ("drawn on the picture" if burn_in else "as an .srt file only") in notes
+    assert saved.read_text(encoding="utf-8") == (
+        "1\n00:00:00,000 --> 00:00:02,000\nQuiet, all day.\n\n"
+    )
+    assert not absent.exists()
+    assert (max(_luma(final, 24)) > 220) is burn_in
+    plan = store.get_director_plan(panel.current_plan_id)
+    assert plan.final_video_path == str(final)
+    assert warnings == []
+
+
 def _save(store, plan_id, titles):
     return store.set_director_finishing(
         plan_id,
@@ -261,6 +294,8 @@ def _save(store, plan_id, titles):
         transition="cut",
         transition_frames=12,
         fade_in_and_out=False,
+        subtitles=[],
+        burn_in_subtitles=True,
     )
 
 

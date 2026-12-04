@@ -13,6 +13,7 @@ from ai_production_pipeline_studio.director import (
     EndCard,
     ProductionPlan,
     ShotStatus,
+    SubtitleCue,
     TitleCue,
     TransitionStyle,
 )
@@ -508,8 +509,10 @@ class TaskStore:
         transition: TransitionStyle,
         transition_frames: int,
         fade_in_and_out: bool,
+        subtitles: list[SubtitleCue],
+        burn_in_subtitles: bool,
     ) -> ProductionPlan:
-        """Save titles, end card and transitions; a finished assembly must be redone."""
+        """Save titles, subtitles, end card and transitions; assembly must be redone."""
         finished = {TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED}
         now = datetime.now(timezone.utc).isoformat()
         with self._connect() as connection:
@@ -526,6 +529,8 @@ class TaskStore:
                 "transition": transition,
                 "transition_frames": transition_frames,
                 "fade_in_and_out": fade_in_and_out,
+                "subtitles": subtitles,
+                "burn_in_subtitles": burn_in_subtitles,
             }
             if all(getattr(plan, name) == value for name, value in changes.items()):
                 return plan

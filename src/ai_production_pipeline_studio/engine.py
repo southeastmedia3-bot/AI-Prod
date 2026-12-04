@@ -7,6 +7,7 @@ import time
 import traceback
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
+from fractions import Fraction
 from pathlib import Path
 
 from PySide6.QtGui import QImageReader
@@ -42,6 +43,7 @@ from ai_production_pipeline_studio.model_routing import (
     workflow_for_output,
 )
 from ai_production_pipeline_studio.storage import TaskStore
+from ai_production_pipeline_studio.subtitles import format_srt
 from ai_production_pipeline_studio.tasks import (
     VALID_TRANSITIONS,
     ProductionTask,
@@ -581,6 +583,8 @@ class TaskEngine:
                     "Concatenate clips in timeline order and encode H.264 MP4.",
                     f"Draw {len(plan.titles)} title(s)"
                     + (" and the end card." if plan.end_card else "; no end card."),
+                    f"Add {len(plan.subtitles)} subtitle(s)"
+                    + (", drawn on the picture." if plan.burn_in_subtitles else " as a file."),
                     f"Shot transition: {plan.transition.replace('_', ' ')}"
                     + ("; fade in and out." if plan.fade_in_and_out else "."),
                     (
@@ -614,6 +618,7 @@ class TaskEngine:
             transition=plan.transition,
             transition_frames=plan.transition_frames,
             fade_in_and_out=plan.fade_in_and_out,
+            subtitles=plan.subtitles if plan.burn_in_subtitles else (),
             cancel_event=cancellation,
             timeout_seconds=self.settings.comfyui_execution_timeout_seconds,
         )
@@ -623,6 +628,17 @@ class TaskEngine:
         current = self.store.get_task(task.task_id)
         if current is None or current.status is TaskStatus.CANCELLED:
             return
+        artifacts = [artifact]
+        if plan.subtitles:
+            # Beside the video, players load it automatically. When the words are already
+            # in the picture that would show them twice, so it goes in a subfolder.
+            subtitle_file = artifact.with_suffix(".srt")
+            if plan.burn_in_subtitles:
+                subtitle_file = artifact.parent / "captions" / subtitle_file.name
+                subtitle_file.parent.mkdir(exist_ok=True)
+            frame_rate = Fraction(plan.frame_rate_numerator, plan.frame_rate_denominator)
+            subtitle_file.write_text(format_srt(plan.subtitles, frame_rate), encoding="utf-8")
+            artifacts.append(subtitle_file)
         self.store.transition(
             task.task_id,
             TaskStatus.VERIFYING,
@@ -630,7 +646,7 @@ class TaskEngine:
             updates={
                 "progress": 90,
                 "current_step": "Final video passed FFprobe checks",
-                "output_artifacts": [artifact],
+                "output_artifacts": artifacts,
             },
         )
         completed_plan = plan.model_copy(

@@ -19,6 +19,8 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QTabWidget,
+    QVBoxLayout,
     QWidget,
 )
 
@@ -28,6 +30,11 @@ from ai_production_pipeline_studio.director import (
     format_title_lines,
     parse_title_lines,
 )
+from ai_production_pipeline_studio.subtitles import (
+    format_subtitle_lines,
+    parse_srt,
+    parse_subtitle_lines,
+)
 
 _DEFAULT_END_CARD_SECONDS = 3.0
 _FINISHING_FIELDS = (
@@ -36,6 +43,8 @@ _FINISHING_FIELDS = (
     "transition",
     "transition_frames",
     "fade_in_and_out",
+    "subtitles",
+    "burn_in_subtitles",
 )
 
 
@@ -45,11 +54,11 @@ def finishing_of(plan: ProductionPlan) -> dict[str, Any]:
 
 
 class TitlesDialog(QDialog):
-    """Edit the titles, transitions and end card of one Director plan."""
+    """Edit the titles, subtitles, transitions and end card of one Director plan."""
 
     def __init__(self, plan: ProductionPlan, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Titles, transitions and end card")
+        self.setWindowTitle("Titles, subtitles, transitions and end card")
         self.setMinimumWidth(520)
         self._plan = plan
         self._frame_rate = Fraction(plan.frame_rate_numerator, plan.frame_rate_denominator)
@@ -99,29 +108,79 @@ class TitlesDialog(QDialog):
         self.fade_edges = QCheckBox("Fade in from black at the start and out at the end")
         self.fade_edges.setChecked(plan.fade_in_and_out)
 
-        note = QLabel(
-            f"Times are seconds within the {plan.target_duration_seconds:g}-second video. "
-            "Titles sit at the bottom unless a line starts with top: or center:. "
-            "The end card covers the last seconds over dimmed footage. Transitions and "
-            "fades do not change the length either."
+        self.subtitle_lines = QPlainTextEdit(
+            format_subtitle_lines(plan.subtitles, self._frame_rate)
         )
-        note.setWordWrap(True)
+        self.subtitle_lines.setPlaceholderText(
+            "One subtitle per line, for example:\n"
+            "Forty hours on one charge. (3-5.5s)"
+        )
+        import_srt = QPushButton("Import .srt file…")
+        import_srt.clicked.connect(self._import_srt)
+        self.burn_in = QCheckBox("Draw subtitles on the picture")
+        self.burn_in.setChecked(plan.burn_in_subtitles)
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
         )
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
-        form = QFormLayout(self)
-        form.addRow(note)
-        form.addRow("Titles", self.title_lines)
-        form.addRow("End card headline", self.headline)
-        form.addRow("End card second line", self.subline)
-        form.addRow("End card length", self.card_seconds)
-        form.addRow("End card logo", logo_row)
-        form.addRow("Between shots", self.transition)
-        form.addRow("Transition length", self.transition_seconds)
-        form.addRow("", self.fade_edges)
-        form.addRow(buttons)
+        self.tabs = QTabWidget()
+        titles_page, titles_form = _page(
+            "Titles sit at the bottom unless a line starts with top: or center:."
+        )
+        titles_form.addRow(self.title_lines)
+        subtitles_page, subtitles_form = _page(
+            "An .srt file is saved too. It goes next to the final video, or in a captions "
+            "folder when the words are drawn on the picture."
+        )
+        subtitles_form.addRow(self.subtitle_lines)
+        subtitles_form.addRow(import_srt)
+        subtitles_form.addRow(self.burn_in)
+        card_page, card_form = _page(
+            "The end card covers the last seconds over dimmed footage."
+        )
+        card_form.addRow("Headline", self.headline)
+        card_form.addRow("Second line", self.subline)
+        card_form.addRow("Length", self.card_seconds)
+        card_form.addRow("Logo", logo_row)
+        transition_page, transition_form = _page(
+            "One style for every cut. The video length does not change."
+        )
+        transition_form.addRow("Between shots", self.transition)
+        transition_form.addRow("Transition length", self.transition_seconds)
+        transition_form.addRow(self.fade_edges)
+        for page, name in (
+            (titles_page, "Titles"),
+            (subtitles_page, "Subtitles"),
+            (card_page, "End card"),
+            (transition_page, "Transitions"),
+        ):
+            self.tabs.addTab(page, name)
+        layout = QVBoxLayout(self)
+        layout.addWidget(
+            QLabel(f"Times are seconds within the {plan.target_duration_seconds:g}-second video.")
+        )
+        layout.addWidget(self.tabs)
+        layout.addWidget(buttons)
+
+    def _import_srt(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Import subtitles", filter="SubRip subtitles (*.srt);;All files (*)"
+        )
+        if not path:
+            return
+        try:
+            content = Path(path).read_text(encoding="utf-8-sig")
+            cues = parse_srt(content, self._frame_rate)
+        except UnicodeDecodeError:
+            QMessageBox.warning(self, "Could not import subtitles", "Save the file as UTF-8.")
+            return
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Could not import subtitles", _readable(exc))
+            return
+        # Replace through the cursor so that Undo restores the earlier text.
+        self.subtitle_lines.selectAll()
+        self.subtitle_lines.insertPlainText(format_subtitle_lines(cues, self._frame_rate))
 
     def _browse_logo(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -166,6 +225,10 @@ class TitlesDialog(QDialog):
                 2, self._frames(self.transition_seconds, self._plan.transition_frames)
             ),
             "fade_in_and_out": self.fade_edges.isChecked(),
+            "subtitles": parse_subtitle_lines(
+                self.subtitle_lines.toPlainText(), self._frame_rate
+            ),
+            "burn_in_subtitles": self.burn_in.isChecked(),
         }
         ProductionPlan.model_validate(self._plan.model_copy(update=values).model_dump())
         return values
@@ -177,6 +240,15 @@ class TitlesDialog(QDialog):
             QMessageBox.warning(self, "Check the settings", _readable(exc))
             return
         super().accept()
+
+
+def _page(note: str) -> tuple[QWidget, QFormLayout]:
+    page = QWidget()
+    form = QFormLayout(page)
+    label = QLabel(note)
+    label.setWordWrap(True)
+    form.addRow(label)
+    return page, form
 
 
 def _readable(error: ValueError) -> str:

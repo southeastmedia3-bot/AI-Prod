@@ -14,7 +14,12 @@ from itertools import pairwise
 from pathlib import Path
 from typing import Any, TypeGuard, cast
 
-from ai_production_pipeline_studio.director import EndCard, TitleCue, TransitionStyle
+from ai_production_pipeline_studio.director import (
+    EndCard,
+    SubtitleCue,
+    TitleCue,
+    TransitionStyle,
+)
 from ai_production_pipeline_studio.titles import build_title_filters
 
 
@@ -639,6 +644,9 @@ def normalize_video_clip(
             temporary_output.unlink()
 
 
+_LONGEST_INLINE_GRAPH = 20_000
+
+
 def _transition_filters(
     style: TransitionStyle, length: int, frame_count: int, index: int, clip_count: int
 ) -> str:
@@ -691,6 +699,7 @@ def assemble_video_clips(
     transition: TransitionStyle = "cut",
     transition_frames: int = 0,
     fade_in_and_out: bool = False,
+    subtitles: Sequence[SubtitleCue] = (),
     cancel_event: threading.Event | None = None,
     timeout_seconds: float = 1800,
 ) -> dict[str, Any]:
@@ -783,7 +792,7 @@ def assemble_video_clips(
             + f"[{label}]"
         )
         labels.append(f"[{label}]")
-    has_text = bool(titles) or end_card is not None
+    has_text = bool(titles) or bool(subtitles) or end_card is not None
     joined = "joined" if has_text or fade_in_and_out else "outv"
     if transition == "crossfade" and len(clips) > 1:
         filter_parts.extend(
@@ -807,6 +816,7 @@ def assemble_video_clips(
                 input_label=joined,
                 output_label=text_output,
                 logo_input=logo_input,
+                subtitles=subtitles,
             )
         except BaseException:
             text_directory.cleanup()
@@ -850,6 +860,13 @@ def assemble_video_clips(
             str(temporary_output),
         ]
     )
+    graph_index = command.index("-filter_complex") + 1
+    if text_directory and len(command[graph_index]) > _LONGEST_INLINE_GRAPH:
+        # Many subtitles exceed the Windows command-line limit, so pass the graph as a
+        # file. The "-/option" form needs FFmpeg 7 or newer.
+        graph_file = Path(text_directory.name) / "graph.txt"
+        graph_file.write_text(command[graph_index], encoding="utf-8")
+        command[graph_index - 1 : graph_index + 1] = ["-/filter_complex", graph_file.name]
     try:
         process = subprocess.Popen(
             command,
