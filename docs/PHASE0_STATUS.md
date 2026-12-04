@@ -60,6 +60,8 @@ only been tried with test tones. None of it has been clicked through by hand.
 - Saving "Configure paths" no longer moves an untouched legacy workflow, recovery
   covers every interrupted task and the saved Qwen API key is encrypted
   (`tests/test_pre_run_fixes.py`).
+- The AI Director fits a maximized 1920x1080 window without scrolling (measured
+  off screen), and the render queue height can be dragged.
 
 ## Open, in suggested order
 
@@ -67,7 +69,7 @@ only been tried with test tones. None of it has been clicked through by hand.
 2. Generated speech, if wanted; sound effects.
 3. Judge start photos and continuation on real renders.
 4. Picture checks do not detect blur, murky pictures or wrong subject matter.
-5. The Director panel still scrolls on a 1920x1080 screen.
+5. The Director panel scrolls on windows smaller than about 1920x1080.
 6. Graph: blur and grade are far too slow for full-size images; grade can crash with
    negative brightness plus gamma; Write Video exports a single frame and overwrites.
 7. Older lint findings, formatting, partly stale or corrupted files in `docs/`,

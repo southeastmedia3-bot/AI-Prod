@@ -139,7 +139,7 @@ class DirectorPanel(QWidget):
         self.brief.setPlaceholderText(
             "Describe the film, product, audience, tone and any required visual beats."
         )
-        self.brief.setMaximumHeight(72)
+        self.brief.setMaximumHeight(56)
         self.deliverable = QComboBox()
         self.deliverable.addItems(
             [
@@ -511,13 +511,16 @@ class DirectorPanel(QWidget):
         detail_splitter.setStretchFactor(0, 3)
         detail_splitter.setStretchFactor(1, 2)
 
-        layout = QVBoxLayout(self)
-        layout.addWidget(
-            QLabel(
-                "AI Director — deterministic or local Qwen-assisted planning, exact frame "
-                "allocation, and approval-gated local ComfyUI shot generation."
+        # Long lists must not force the whole panel wider than the window.
+        for combo in (self.plan_picker, self.take_picker, self.render_quality):
+            combo.setSizeAdjustPolicy(
+                QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
             )
-        )
+            combo.setMinimumContentsLength(14)
+        layout = QVBoxLayout(self)
+        layout.setSpacing(4)
+        shot_layout.setSpacing(4)
+        shot_layout.setContentsMargins(0, 0, 0, 0)
         layout.addLayout(brief_form)
         layout.addLayout(actions)
         layout.addWidget(self.dependency_status)
@@ -875,11 +878,12 @@ class DirectorPanel(QWidget):
                     enabled = False
                 else:
                     detail = (
-                        f"Workflow configured for {output_name}: {workflow}. ComfyUI availability "
-                        "and workflow nodes will be checked asynchronously before approval."
+                        f"Workflow for {output_name}: {workflow.name}. "
+                        "ComfyUI is checked before approval."
                     )
                     enabled = True
         self.dependency_status.setText(detail)
+        self.dependency_status.setToolTip(str(workflow) if workflow else "")
         self._workflow_configured = enabled
         self.approve_button.setEnabled(enabled)
         if enabled:
@@ -1122,12 +1126,13 @@ class DirectorPanel(QWidget):
             f"{plan.resolution} ({plan.aspect_ratio}), {len(plan.scenes)} scenes / "
             f"{len(plan.shots)} shots. "
             + (
-                f"Final video: {plan.final_video_path}"
+                f"Final video: {Path(plan.final_video_path).name}"
                 if plan.final_video_path
                 else "Shot outputs are not yet assembled into a finished video."
             )
             + (f" Finishing: {_describe_finishing(plan)}." if _has_finishing(plan) else "")
         )
+        self.plan_summary.setToolTip(plan.final_video_path or "")
         details = plan.model_dump_json(indent=2)
         if self.plan_details.toPlainText() != details:  # Rewriting would reset the scroll.
             self.plan_details.setPlainText(details)
