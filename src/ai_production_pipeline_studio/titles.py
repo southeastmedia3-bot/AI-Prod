@@ -1,4 +1,4 @@
-"""Draw Director titles and end cards onto the assembled timeline with FFmpeg."""
+"""Draw Director titles, end cards and logos onto the assembled timeline with FFmpeg."""
 
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ def _wrap(text: str, font_size: int, width: int) -> list[str]:
     return textwrap.wrap(text, width=max(1, int(width * 0.88 / glyph_width))) or [text]
 
 
-def build_title_filter(
+def build_title_filters(
     work_directory: Path,
     *,
     titles: Sequence[TitleCue],
@@ -46,8 +46,14 @@ def build_title_filter(
     height: int,
     total_frames: int,
     frames_per_second: float,
-) -> str:
-    """Write the font and text files, and return the filter chain that draws them.
+    input_label: str,
+    output_label: str,
+    logo_input: int | None = None,
+) -> list[str]:
+    """Write the font and text files, and return the filter-graph parts that draw them.
+
+    logo_input is the FFmpeg input index of the end card logo, supplied as a looped
+    image at the timeline frame rate.
 
     FFmpeg must run with work_directory as its current directory. Files are referred
     to by name so that drive letters and user text never need filter-graph escaping.
@@ -96,11 +102,29 @@ def build_title_filter(
         rows = [(line, headline_size) for line in _wrap(end_card.headline, headline_size, width)]
         if end_card.subline:
             rows += [(line, subline_size) for line in _wrap(end_card.subline, subline_size, width)]
-        top = (height - sum(round(size * 1.4) for _, size in rows)) // 2
+        slot_width, slot_height = round(width * 0.5), round(height * 0.2)
+        logo_space = slot_height + round(base * 0.03) if logo_input is not None else 0
+        top = (height - logo_space - sum(round(size * 1.4) for _, size in rows)) // 2
+        logo_top = top
+        top += logo_space
         # The card fades in and stays up through the final frame.
         alpha = f"clip((n-{start})/{fade},0,1)"
         for line, size in rows:
             draw(line, size, top + size, start, total_frames, alpha)
             top += round(size * 1.4)
 
-    return ",".join(filters)
+        if logo_input is not None:
+            return [
+                f"[{input_label}]{','.join(filters)}[lettered]",
+                (
+                    f"[{logo_input}:v:0]scale={slot_width}:{slot_height}:"
+                    "force_original_aspect_ratio=decrease,format=rgba,"
+                    f"fade=t=in:s={start}:n={fade}:alpha=1[logo]"
+                ),
+                (
+                    f"[lettered][logo]overlay=x=(W-w)/2:y={logo_top}+({slot_height}-h)/2:"
+                    f"enable='gte(n,{start})',format=yuv420p[{output_label}]"
+                ),
+            ]
+
+    return [f"[{input_label}]{','.join(filters)}[{output_label}]"]

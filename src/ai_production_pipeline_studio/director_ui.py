@@ -60,7 +60,7 @@ from ai_production_pipeline_studio.qwen import create_qwen_shot_plan
 from ai_production_pipeline_studio.storage import TaskStore
 from ai_production_pipeline_studio.tasks import ProductionTask, TaskKind, TaskStatus
 from ai_production_pipeline_studio.titles import find_title_font
-from ai_production_pipeline_studio.titles_ui import TitlesDialog
+from ai_production_pipeline_studio.titles_ui import TitlesDialog, finishing_of
 
 logger = logging.getLogger(__name__)
 
@@ -417,14 +417,14 @@ class DirectorPanel(QWidget):
             "tests/test_director_ui.py::test_soundtrack_selection_is_persisted",
             "Removes the selected optional audio source from the plan.",
         )
-        self.titles_button = QPushButton("Titles and end card…")
+        self.titles_button = QPushButton("Titles and transitions…")
         self._wire_button(
             self.titles_button,
             "director.edit_titles",
-            "Edit titles and end card",
+            "Edit titles, transitions and end card",
             self._edit_titles,
             "tests/test_titles.py::test_saving_titles_after_assembly_allows_a_new_final_video",
-            "Saves on-screen text for final assembly; an existing final video must be rebuilt.",
+            "Saves finishing settings for assembly; an existing final video must be rebuilt.",
             preconditions=("A Director video plan is selected and assembly is not running.",),
         )
         self.titles_button.setEnabled(False)
@@ -958,7 +958,7 @@ class DirectorPanel(QWidget):
                 if plan.final_video_path
                 else "Shot outputs are not yet assembled into a finished video."
             )
-            + (f" On-screen text: {_describe_titles(plan)}." if _has_text(plan) else "")
+            + (f" Finishing: {_describe_finishing(plan)}." if _has_finishing(plan) else "")
         )
         details = plan.model_dump_json(indent=2)
         if self.plan_details.toPlainText() != details:  # Rewriting would reset the scroll.
@@ -972,7 +972,7 @@ class DirectorPanel(QWidget):
             soundtrack_editable and plan.soundtrack_path is not None
         )
         self.save_prompt_button.setEnabled(_is_editable(plan) and bool(plan.shots))
-        # Storyboard images are never assembled, so they cannot carry on-screen text.
+        # Storyboard images are never assembled, so they take no finishing settings.
         storyboard = any(shot.task_id for shot in plan.shots) and any(
             job.task != "video_clip" for job in plan.generation_jobs
         )
@@ -1338,7 +1338,7 @@ class DirectorPanel(QWidget):
         dialog = TitlesDialog(plan, self)
         if dialog.exec() != TitlesDialog.DialogCode.Accepted:
             return
-        changed = (dialog.titles, dialog.end_card) != (plan.titles, plan.end_card)
+        changed = dialog.values != finishing_of(plan)
         if changed and plan.final_video_path is not None:
             answer = QMessageBox.question(
                 self,
@@ -1351,9 +1351,9 @@ class DirectorPanel(QWidget):
             if answer != QMessageBox.StandardButton.Yes:
                 return
         try:
-            self.store.set_director_titles(plan.plan_id, dialog.titles, dialog.end_card)
+            self.store.set_director_finishing(plan.plan_id, **dialog.values)
         except (sqlite3.Error, KeyError, ValueError) as exc:
-            QMessageBox.warning(self, "Could not save titles", str(exc))
+            QMessageBox.warning(self, "Could not save the settings", str(exc))
             return
         self.refresh_plan_picker(select_plan_id=plan.plan_id)
 
@@ -1739,12 +1739,18 @@ class DirectorPanel(QWidget):
                     f"The selected media contains no audio stream: {soundtrack}",
                 )
                 return
-        if _has_text(plan):
+        if plan.titles or plan.end_card is not None:
             try:
                 find_title_font()
             except FileNotFoundError as exc:
                 QMessageBox.warning(self, "Titles cannot be drawn", str(exc))
                 return
+        logo = plan.end_card.logo_path if plan.end_card else None
+        if logo and not Path(logo).is_file():
+            QMessageBox.warning(
+                self, "Logo unavailable", f"The end card logo no longer exists: {logo}"
+            )
+            return
         confirmation = QMessageBox(self)
         confirmation.setIcon(QMessageBox.Icon.Question)
         confirmation.setWindowTitle("Review shots before assembly")
@@ -1762,8 +1768,8 @@ class DirectorPanel(QWidget):
         ]
         if unopened:
             notes.append(f"Not opened since the app started: shot {', '.join(unopened)}.")
-        if _has_text(plan):
-            notes.append(f"On-screen text: {_describe_titles(plan)}.")
+        if _has_finishing(plan):
+            notes.append(f"Finishing: {_describe_finishing(plan)}.")
         confirmation.setInformativeText(
             "".join(f"{note}\n" for note in notes)
             + ("\n" if notes else "")
@@ -1882,11 +1888,16 @@ def _is_editable(plan: ProductionPlan) -> bool:
     )
 
 
-def _has_text(plan: ProductionPlan) -> bool:
-    return bool(plan.titles) or plan.end_card is not None
+def _has_finishing(plan: ProductionPlan) -> bool:
+    return (
+        bool(plan.titles)
+        or plan.end_card is not None
+        or plan.transition != "cut"
+        or plan.fade_in_and_out
+    )
 
 
-def _describe_titles(plan: ProductionPlan) -> str:
+def _describe_finishing(plan: ProductionPlan) -> str:
     frame_rate = Fraction(plan.frame_rate_numerator, plan.frame_rate_denominator)
     parts = [
         f"“{title.text}” at {format_seconds(title.start_frame, frame_rate)}–"
@@ -1897,7 +1908,14 @@ def _describe_titles(plan: ProductionPlan) -> str:
         parts.append(
             f"end card “{plan.end_card.headline}” for the last "
             f"{format_seconds(plan.end_card.duration_frames, frame_rate)} s"
+            + (" with a logo" if plan.end_card.logo_path else "")
         )
+    length = format_seconds(plan.transition_frames, frame_rate)
+    if plan.transition != "cut":
+        name = "crossfades" if plan.transition == "crossfade" else "fades through black"
+        parts.append(f"{name} of {length} s between shots")
+    if plan.fade_in_and_out:
+        parts.append(f"{length} s fade in and out")
     return "; ".join(parts)
 
 

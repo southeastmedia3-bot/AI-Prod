@@ -253,16 +253,27 @@ def test_saving_titles_after_assembly_allows_a_new_final_video(
     assert warnings == []
 
 
+def _save(store, plan_id, titles):
+    return store.set_director_finishing(
+        plan_id,
+        titles=titles,
+        end_card=None,
+        transition="cut",
+        transition_frames=12,
+        fade_in_and_out=False,
+    )
+
+
 def test_unchanged_titles_keep_the_plan_and_active_assembly_blocks_edits(
     warnings, tmp_path
 ) -> None:
     panel, store, _settings = _panel(tmp_path)
     plan_id = panel.current_plan_id
-    saved = store.set_director_titles(plan_id, [_title(0, 24)], None)
-    assert store.set_director_titles(plan_id, [_title(0, 24)], None) == saved
+    saved = _save(store, plan_id, [_title(0, 24)])
+    assert _save(store, plan_id, [_title(0, 24)]) == saved
     assert saved.status is DirectorPlanStatus.DRAFT
     with pytest.raises(ValueError, match="ends after the video"):
-        store.set_director_titles(plan_id, [_title(0, 500)], None)
+        _save(store, plan_id, [_title(0, 500)])
 
     panel.complete_preflight(plan_id, ready=True, detail="ok", output_type="video")
     plan = store.get_director_plan(plan_id)
@@ -270,7 +281,7 @@ def test_unchanged_titles_keep_the_plan_and_active_assembly_blocks_edits(
     # Point the plan at a task that is still pending, standing in for a running assembly.
     store.update_director_plan(plan.model_copy(update={"assembly_task_id": plan.shots[0].task_id}))
     with pytest.raises(ValueError, match="assembly to finish"):
-        store.set_director_titles(plan_id, [], None)
+        _save(store, plan_id, [])
 
 
 def test_storyboard_image_plans_cannot_take_titles(warnings, tmp_path) -> None:
@@ -303,4 +314,6 @@ def test_the_dialog_stays_open_until_the_text_fits(warnings) -> None:
 def test_the_dialog_keeps_an_unedited_end_card_length(app) -> None:
     card = EndCard(headline="Aero", duration_frames=25)  # 1.041666… seconds.
 
-    assert TitlesDialog(_plan(end_card=card)).read_values() == ([], card)
+    values = TitlesDialog(_plan(end_card=card, transition_frames=13)).read_values()
+
+    assert (values["end_card"], values["transition_frames"]) == (card, 13)

@@ -581,6 +581,8 @@ class TaskEngine:
                     "Concatenate clips in timeline order and encode H.264 MP4.",
                     f"Draw {len(plan.titles)} title(s)"
                     + (" and the end card." if plan.end_card else "; no end card."),
+                    f"Shot transition: {plan.transition.replace('_', ' ')}"
+                    + ("; fade in and out." if plan.fade_in_and_out else "."),
                     (
                         f"Mix soundtrack {soundtrack.name} to the exact timeline duration."
                         if soundtrack is not None
@@ -609,6 +611,9 @@ class TaskEngine:
             soundtrack_path=soundtrack,
             titles=plan.titles,
             end_card=plan.end_card,
+            transition=plan.transition,
+            transition_frames=plan.transition_frames,
+            fade_in_and_out=plan.fade_in_and_out,
             cancel_event=cancellation,
             timeout_seconds=self.settings.comfyui_execution_timeout_seconds,
         )

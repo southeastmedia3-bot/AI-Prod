@@ -126,6 +126,7 @@ class SubtitleCue(BaseModel):
 
 
 TitlePosition = Literal["bottom", "center", "top"]
+TransitionStyle = Literal["cut", "crossfade", "fade_black"]
 
 
 class TitleCue(BaseModel):
@@ -153,6 +154,7 @@ class EndCard(BaseModel):
     headline: str = Field(min_length=1, max_length=120)
     subline: str = Field(default="", max_length=200)
     duration_frames: int = Field(gt=0)
+    logo_path: str | None = Field(default=None, max_length=2000)
 
 
 class SelectedModel(BaseModel):
@@ -252,6 +254,10 @@ class ProductionPlan(BaseModel):
     subtitles: list[SubtitleCue] = Field(default_factory=list)
     titles: list[TitleCue] = Field(default_factory=list, max_length=50)
     end_card: EndCard | None = None
+    transition: TransitionStyle = "cut"
+    # Length of each shot transition and of the opening and closing fades.
+    transition_frames: int = Field(default=12, ge=2, le=600)
+    fade_in_and_out: bool = False
     selected_models: list[SelectedModel] = Field(default_factory=list)
     workflow_requirements: list[WorkflowRequirement] = Field(default_factory=list)
     generation_jobs: list[GenerationJob] = Field(default_factory=list)
@@ -280,6 +286,18 @@ class ProductionPlan(BaseModel):
                 raise ValueError(
                     f"Titles {first.text!r} and {second.text!r} share a position and a time."
                 )
+        return self
+
+    @model_validator(mode="after")
+    def validate_transitions(self) -> ProductionPlan:
+        if self.transition != "cut" and self.shots:
+            shortest = min(shot.duration_frames for shot in self.shots)
+            if self.transition_frames > shortest:
+                raise ValueError(
+                    f"The transition is longer than the shortest shot ({shortest} frames)."
+                )
+        if self.fade_in_and_out and self.transition_frames * 2 > self.target_total_frames:
+            raise ValueError("The opening and closing fades are longer than the video.")
         return self
 
     @model_validator(mode="after")

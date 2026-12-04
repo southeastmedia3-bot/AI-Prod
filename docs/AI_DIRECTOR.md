@@ -101,10 +101,10 @@ lists shots whose current take has not been opened since the app started.
 earlier completed take current again, restores its prompt, and requires the final
 video to be assembled again. **Show plan JSON** reveals the full plan.
 
-## Titles and end card
+## Titles, transitions and end card
 
-**Titles and end card…** edits the on-screen text drawn during final assembly. No
-shot is rendered again. Enter one title per line with its time in seconds:
+**Titles and transitions…** edits what is added during final assembly. No shot is
+rendered again. Enter one title per line with its time in seconds:
 
 ```text
 Meet Aero (0-3s)
@@ -117,11 +117,19 @@ wraps, and titles fade in and out. Two titles cannot share a position and a time
 The end card has a headline and an optional second line. It covers the last
 seconds of the timeline over heavily dimmed footage, so the video length does not
 change; titles cannot overlap it. Shots under the end card are still rendered.
+An optional PNG or JPEG logo sits above the headline, scaled to fit half the
+width and a fifth of the height. Transparency is kept.
 
-Text can be changed after assembly. The previous final video stays on disk and is
+**Between shots** chooses a hard cut (default), a crossfade or a fade through
+black, with one length for the whole video. A crossfade holds the last frame of
+the outgoing shot while the next one appears, so every shot still starts on its
+planned frame. The transition cannot be longer than the shortest shot. The
+opening and closing fades to black use the same length.
+
+These settings can be changed after assembly. The previous final video stays on disk and is
 listed in the plan; assemble again to make the new one. Text uses Segoe UI Bold or
 Arial Bold from the Windows Fonts folder, so scripts those fonts lack will not
-display. Logos, custom fonts and colours are not supported.
+display. Custom fonts and colours are not supported.
 
 ## When ComfyUI is unavailable
 
@@ -267,9 +275,8 @@ nested widget-value object from a UI workflow is not the API prompt shape.
   installed model files and any required custom nodes. The preflight validates
   declared prompt/frame-count/frame-rate mappings and available nodes, but does
   not inspect model licenses or guarantee hardware fit.
-- Assembly uses hard cuts. The video is silent unless a soundtrack is selected.
-  Voiceover, separate sound effects, subtitles, logos and transitions are not
-  added to the export.
+- The video is silent unless a soundtrack is selected. Voiceover, separate sound
+  effects and subtitles are not added to the export.
 - Production-quality generation still needs a real per-shot run of the
   headphones brief; the synthetic-clip and mocked tests do not establish visual
   quality, consistency between shots or prompt adherence.

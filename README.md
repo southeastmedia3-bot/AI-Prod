@@ -65,9 +65,9 @@ workflow is configured. Video clip frame counts and frame rates are checked
 with FFprobe. Wan2.2's temporal decoder can return up to three fewer frames
 than requested; the Studio pads only that bounded shortfall and verifies the
 exact target before assembly. Completed clips can be assembled into an H.264 MP4
-with optional timed titles, an end card and a soundtrack, with final frame count,
-dimensions, frame rate and decode validation. Transitions, voiceover, subtitles
-and logos are not implemented.
+with optional timed titles, shot transitions, an end card with a logo and a
+soundtrack, with final frame count, dimensions, frame rate and decode validation.
+Voiceover and subtitles are not implemented.
 See [AI Director implementation status](./docs/AI_DIRECTOR.md).
 
 ## Model and generation readiness

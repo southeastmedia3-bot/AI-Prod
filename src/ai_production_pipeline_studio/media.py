@@ -14,8 +14,8 @@ from itertools import pairwise
 from pathlib import Path
 from typing import Any, TypeGuard, cast
 
-from ai_production_pipeline_studio.director import EndCard, TitleCue
-from ai_production_pipeline_studio.titles import build_title_filter
+from ai_production_pipeline_studio.director import EndCard, TitleCue, TransitionStyle
+from ai_production_pipeline_studio.titles import build_title_filters
 
 
 def _as_path(value: str | Path | None) -> Path | None:
@@ -639,6 +639,41 @@ def normalize_video_clip(
             temporary_output.unlink()
 
 
+def _transition_filters(
+    style: TransitionStyle, length: int, frame_count: int, index: int, clip_count: int
+) -> str:
+    """Per-clip filters that prepare one normalized clip for the chosen transition."""
+    first, last = index == 0, index == clip_count - 1
+    if style == "crossfade" and not last:
+        # The overlap comes from holding the last frame, so no later shot moves.
+        return f",tpad=stop_mode=clone:stop={length}"
+    if style == "fade_black":
+        fade_out = length // 2
+        parts = "" if first else f",fade=t=in:s=0:n={length - fade_out}"
+        if not last:
+            parts += f",fade=t=out:s={frame_count - fade_out}:n={fade_out}"
+        return parts
+    return ""
+
+
+def _crossfade_filters(
+    frame_counts: list[int], length: int, fps: float, output_label: str
+) -> list[str]:
+    """Dissolve into each clip over its first frames while keeping the timeline length."""
+    parts = []
+    current = "clip0"
+    start = 0
+    for index in range(1, len(frame_counts)):
+        start += frame_counts[index - 1]
+        label = output_label if index == len(frame_counts) - 1 else f"mix{index}"
+        parts.append(
+            f"[{current}][clip{index}]xfade=transition=fade:"
+            f"duration={length / fps:.9f}:offset={start / fps:.9f}[{label}]"
+        )
+        current = label
+    return parts
+
+
 def assemble_video_clips(
     clips: Sequence[tuple[str | Path, int]],
     *,
@@ -653,6 +688,9 @@ def assemble_video_clips(
     soundtrack_path: str | Path | None = None,
     titles: Sequence[TitleCue] = (),
     end_card: EndCard | None = None,
+    transition: TransitionStyle = "cut",
+    transition_frames: int = 0,
+    fade_in_and_out: bool = False,
     cancel_event: threading.Event | None = None,
     timeout_seconds: float = 1800,
 ) -> dict[str, Any]:
@@ -664,6 +702,12 @@ def assemble_video_clips(
         raise ValueError("Clip frame counts must sum to the exact target timeline length.")
     if timeout_seconds <= 0:
         raise ValueError("Assembly timeout must be greater than zero.")
+    if (transition != "cut" or fade_in_and_out) and transition_frames < 2:
+        raise ValueError("Transitions and fades must last at least two frames.")
+    if transition != "cut" and transition_frames > min(count for _, count in clips):
+        raise ValueError("The transition is longer than the shortest clip.")
+    if fade_in_and_out and transition_frames * 2 > total_frames:
+        raise ValueError("The opening and closing fades are longer than the video.")
     if cancel_event is not None and cancel_event.is_set():
         raise RuntimeError("Video assembly was cancelled before it started.")
 
@@ -698,6 +742,11 @@ def assemble_video_clips(
         if soundtrack_metadata["has_audio"] is not True:
             raise ValueError(f"Soundtrack input has no audio stream: {soundtrack}")
 
+    logo: Path | None = None
+    if end_card is not None and end_card.logo_path:
+        logo = Path(end_card.logo_path).expanduser().resolve()
+        if not logo.is_file():
+            raise FileNotFoundError(f"End card logo not found: {logo}")
     destination = Path(output_path).expanduser().resolve()
     destination.parent.mkdir(parents=True, exist_ok=True)
     if destination.exists():
@@ -711,6 +760,13 @@ def assemble_video_clips(
         command.extend(["-i", str(Path(clip_path).expanduser().resolve())])
     if soundtrack is not None:
         command.extend(["-stream_loop", "-1", "-i", str(soundtrack)])
+    logo_input: int | None = None
+    if logo is not None:
+        logo_input = len(clips) + (soundtrack is not None)
+        command.extend(
+            ["-loop", "1", "-framerate", fps_text, "-t", f"{total_frames / fps:.9f}",
+             "-i", str(logo)]
+        )
     filter_parts: list[str] = []
     labels: list[str] = []
     for index, (_, frame_count) in enumerate(clips):
@@ -720,19 +776,27 @@ def assemble_video_clips(
             f"fps=fps={fps_text}:round=near,trim=end_frame={frame_count},"
             f"setpts=PTS-STARTPTS,scale={width}:{height}:"
             "force_original_aspect_ratio=decrease,"
-            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p[{label}]"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p"
+            + _transition_filters(
+                transition, transition_frames, frame_count, index, len(clips)
+            )
+            + f"[{label}]"
         )
         labels.append(f"[{label}]")
     has_text = bool(titles) or end_card is not None
-    concat_label = "[joined]" if has_text else "[outv]"
-    filter_parts.append(
-        f"{''.join(labels)}concat=n={len(clips)}:v=1:a=0{concat_label}"
-    )
+    joined = "joined" if has_text or fade_in_and_out else "outv"
+    if transition == "crossfade" and len(clips) > 1:
+        filter_parts.extend(
+            _crossfade_filters([count for _, count in clips], transition_frames, fps, joined)
+        )
+    else:
+        filter_parts.append(f"{''.join(labels)}concat=n={len(clips)}:v=1:a=0[{joined}]")
+    text_output = "texted" if fade_in_and_out else "outv"
     text_directory: tempfile.TemporaryDirectory[str] | None = None
     if has_text:
         text_directory = tempfile.TemporaryDirectory(prefix=".titles-", dir=destination.parent)
         try:
-            chain = build_title_filter(
+            text_filters = build_title_filters(
                 Path(text_directory.name),
                 titles=titles,
                 end_card=end_card,
@@ -740,11 +804,22 @@ def assemble_video_clips(
                 height=height,
                 total_frames=total_frames,
                 frames_per_second=fps,
+                input_label=joined,
+                output_label=text_output,
+                logo_input=logo_input,
             )
         except BaseException:
             text_directory.cleanup()
             raise
-        filter_parts.append(f"[joined]{chain}[outv]")
+        filter_parts.extend(text_filters)
+    if fade_in_and_out:
+        # Applied last so that titles and the end card fade with the picture. The
+        # closing fade is one frame shorter so that the final frame is fully black.
+        filter_parts.append(
+            f"[{text_output if has_text else joined}]"
+            f"fade=t=in:s=0:n={transition_frames},"
+            f"fade=t=out:s={total_frames - transition_frames}:n={transition_frames - 1}[outv]"
+        )
     command.extend(["-filter_complex", ";".join(filter_parts), "-map", "[outv]"])
     if soundtrack is None:
         command.append("-an")

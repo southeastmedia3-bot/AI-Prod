@@ -14,6 +14,7 @@ from ai_production_pipeline_studio.director import (
     ProductionPlan,
     ShotStatus,
     TitleCue,
+    TransitionStyle,
 )
 from ai_production_pipeline_studio.tasks import (
     VALID_TRANSITIONS,
@@ -498,13 +499,17 @@ class TaskStore:
             )
         return updated
 
-    def set_director_titles(
+    def set_director_finishing(
         self,
         plan_id: str,
+        *,
         titles: list[TitleCue],
         end_card: EndCard | None,
+        transition: TransitionStyle,
+        transition_frames: int,
+        fade_in_and_out: bool,
     ) -> ProductionPlan:
-        """Save titles and the end card; a finished or failed assembly must be redone."""
+        """Save titles, end card and transitions; a finished assembly must be redone."""
         finished = {TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED}
         now = datetime.now(timezone.utc).isoformat()
         with self._connect() as connection:
@@ -515,9 +520,15 @@ class TaskStore:
             if row is None:
                 raise KeyError(f"Unknown director plan: {plan_id}")
             plan = ProductionPlan.model_validate_json(row["plan_json"])
-            if plan.titles == titles and plan.end_card == end_card:
+            changes: dict[str, object] = {
+                "titles": titles,
+                "end_card": end_card,
+                "transition": transition,
+                "transition_frames": transition_frames,
+                "fade_in_and_out": fade_in_and_out,
+            }
+            if all(getattr(plan, name) == value for name, value in changes.items()):
                 return plan
-            changes: dict[str, object] = {"titles": titles, "end_card": end_card}
             if plan.assembly_task_id is not None:
                 found = connection.execute(
                     "SELECT task_json FROM tasks WHERE task_id = ?", (plan.assembly_task_id,)
