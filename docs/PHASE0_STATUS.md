@@ -43,17 +43,19 @@ warning thresholds were set from about twenty earlier local renders.
 
 ## Finishing (2026-12-04)
 
-Timed titles, typed or imported subtitles, an end card with a logo, crossfades or
-fades through black, and opening and closing fades are applied during final
-assembly and can be changed afterwards without rendering shots again (see
-`AI_DIRECTOR.md`). Tests are in `tests/test_titles.py`,
-`tests/test_subtitles.py` and `tests/test_transitions.py`, including real FFmpeg
-renders of synthetic clips. Not yet tried by hand or on generated footage.
+Timed titles, typed or imported subtitles, a recorded voiceover mixed over the
+soundtrack, an end card with a logo, crossfades or fades through black, and
+opening and closing fades are applied during final assembly and can be changed
+afterwards without rendering shots again (see `AI_DIRECTOR.md`). Tests are in
+`tests/test_titles.py`, `tests/test_subtitles.py`, `tests/test_voiceover.py` and
+`tests/test_transitions.py`, including real FFmpeg renders. The picture features
+were also assembled from a copy of the earlier draft run's clips. Voiceover has
+only been tried with test tones. None of it has been clicked through by hand.
 
 ## Open, in suggested order
 
 1. Live check of the shot review loop, then a 30 s ad made only with the app.
-2. Voiceover.
+2. Generated speech, if wanted; sound effects.
 3. Continuity between split shots (for example, start from the previous last frame).
 4. Picture checks do not detect blur, murky pictures or wrong subject matter.
 5. The Director panel still scrolls on a 1920x1080 screen.

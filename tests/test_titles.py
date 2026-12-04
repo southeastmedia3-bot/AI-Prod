@@ -296,6 +296,8 @@ def _save(store, plan_id, titles):
         fade_in_and_out=False,
         subtitles=[],
         burn_in_subtitles=True,
+        voiceover_path=None,
+        voiceover_start_frame=0,
     )
 
 

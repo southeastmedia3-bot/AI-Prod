@@ -647,6 +647,72 @@ def normalize_video_clip(
 _LONGEST_INLINE_GRAPH = 20_000
 
 
+def check_voiceover(
+    path: str | Path,
+    *,
+    available_seconds: float,
+    ffprobe_executable: str | Path | None = None,
+) -> None:
+    """Reject a recording that has no sound or would be cut off by the end of the video."""
+    metadata = probe_media_file(path, ffprobe_executable=ffprobe_executable)
+    if metadata["has_audio"] is not True:
+        raise ValueError(f"Voiceover file has no audio stream: {path}")
+    length = metadata.get("duration_seconds")
+    if length is None:
+        raise ValueError(f"The length of the voiceover could not be read: {path}")
+    # Compressed formats report a few hundredths of a second of padding.
+    if length > available_seconds + 0.1:
+        raise ValueError(
+            f"The voiceover is {length:.1f} s long but only {available_seconds:.1f} s "
+            "of video remain after its start."
+        )
+
+
+def _audio_filters(
+    *,
+    music_input: int | None,
+    voice_input: int | None,
+    duration_seconds: float,
+    voice_delay_seconds: float,
+) -> list[str]:
+    """Filter-graph parts that produce [outa] from the soundtrack and the voiceover."""
+    parts: list[str] = []
+    stereo = "aresample=48000,aformat=channel_layouts=stereo"
+    if music_input is not None:
+        fade_duration = min(2.0, duration_seconds)
+        fade_start = duration_seconds - fade_duration
+        shaping = f",{stereo}[music]" if voice_input is not None else "[outa]"
+        parts.append(
+            f"[{music_input}:a:0]atrim=duration={duration_seconds:.9f},"
+            "asetpts=PTS-STARTPTS,"
+            f"afade=t=out:st={fade_start:.9f}:d={fade_duration:.9f}{shaping}"
+        )
+    if voice_input is None:
+        return parts
+    label = "outa" if music_input is None else "voice"
+    parts.append(
+        f"[{voice_input}:a:0]asetpts=PTS-STARTPTS,{stereo},"
+        f"adelay={round(voice_delay_seconds * 1000)}:all=1,apad,"
+        f"atrim=duration={duration_seconds:.9f}[{label}]"
+    )
+    if music_input is not None:
+        # The voice drives a compressor on the music, which recovers during pauses.
+        parts.extend(
+            [
+                "[voice]asplit=2[key][speech]",
+                (
+                    "[music][key]sidechaincompress=threshold=0.02:ratio=10:"
+                    "attack=20:release=500[ducked]"
+                ),
+                (
+                    "[ducked][speech]amix=inputs=2:duration=first:normalize=0,"
+                    "alimiter=limit=0.95:level=disabled[outa]"
+                ),
+            ]
+        )
+    return parts
+
+
 def _transition_filters(
     style: TransitionStyle, length: int, frame_count: int, index: int, clip_count: int
 ) -> str:
@@ -700,6 +766,8 @@ def assemble_video_clips(
     transition_frames: int = 0,
     fade_in_and_out: bool = False,
     subtitles: Sequence[SubtitleCue] = (),
+    voiceover_path: str | Path | None = None,
+    voiceover_start_frame: int = 0,
     cancel_event: threading.Event | None = None,
     timeout_seconds: float = 1800,
 ) -> dict[str, Any]:
@@ -750,6 +818,16 @@ def assemble_video_clips(
         )
         if soundtrack_metadata["has_audio"] is not True:
             raise ValueError(f"Soundtrack input has no audio stream: {soundtrack}")
+    voiceover = Path(voiceover_path).expanduser().resolve() if voiceover_path else None
+    if voiceover is not None:
+        if not 0 <= voiceover_start_frame < total_frames:
+            raise ValueError("The voiceover must start before the video ends.")
+        check_voiceover(
+            voiceover,
+            available_seconds=(total_frames - voiceover_start_frame) / fps,
+            ffprobe_executable=ffprobe_executable,
+        )
+    has_audio = soundtrack is not None or voiceover is not None
 
     logo: Path | None = None
     if end_card is not None and end_card.logo_path:
@@ -769,9 +847,11 @@ def assemble_video_clips(
         command.extend(["-i", str(Path(clip_path).expanduser().resolve())])
     if soundtrack is not None:
         command.extend(["-stream_loop", "-1", "-i", str(soundtrack)])
+    if voiceover is not None:
+        command.extend(["-i", str(voiceover)])
     logo_input: int | None = None
     if logo is not None:
-        logo_input = len(clips) + (soundtrack is not None)
+        logo_input = len(clips) + (soundtrack is not None) + (voiceover is not None)
         command.extend(
             ["-loop", "1", "-framerate", fps_text, "-t", f"{total_frames / fps:.9f}",
              "-i", str(logo)]
@@ -831,17 +911,18 @@ def assemble_video_clips(
             f"fade=t=out:s={total_frames - transition_frames}:n={transition_frames - 1}[outv]"
         )
     command.extend(["-filter_complex", ";".join(filter_parts), "-map", "[outv]"])
-    if soundtrack is None:
+    if not has_audio:
         command.append("-an")
     else:
-        audio_input_index = len(clips)
-        duration_seconds = total_frames / fps
-        fade_duration = min(2.0, duration_seconds)
-        fade_start = duration_seconds - fade_duration
-        filter_parts[-1] += (
-            f";[{audio_input_index}:a:0]atrim=duration={duration_seconds:.9f},"
-            "asetpts=PTS-STARTPTS,"
-            f"afade=t=out:st={fade_start:.9f}:d={fade_duration:.9f}[outa]"
+        filter_parts.extend(
+            _audio_filters(
+                music_input=len(clips) if soundtrack is not None else None,
+                voice_input=(
+                    len(clips) + (soundtrack is not None) if voiceover is not None else None
+                ),
+                duration_seconds=total_frames / fps,
+                voice_delay_seconds=voiceover_start_frame / fps,
+            )
         )
         command[command.index("-filter_complex") + 1] = ";".join(filter_parts)
         command.extend(["-map", "[outa]", "-c:a", "aac", "-b:a", "192k"])
@@ -919,7 +1000,7 @@ def assemble_video_clips(
         audio_stream_count = 0
         if _is_audio_stream_list(audio_streams):
             audio_stream_count = len(audio_streams)
-            if soundtrack is not None and audio_stream_count == 1:
+            if has_audio and audio_stream_count == 1:
                 audio_duration = _coerce_float(audio_streams[0].get("duration"))
         if (
             result_metadata["frame_count"] != total_frames
@@ -928,17 +1009,17 @@ def assemble_video_clips(
             or result_metadata["frame_rate"] is None
             or abs(result_metadata["frame_rate"] - fps) > 0.02
             or result_metadata["video_codec"] != "h264"
-            or result_metadata["has_audio"] is not (soundtrack is not None)
+            or result_metadata["has_audio"] is not has_audio
             or (
-                soundtrack is not None
+                has_audio
                 and result_metadata.get("audio_codec") != "aac"
             )
             or (
-                soundtrack is not None
+                has_audio
                 and audio_stream_count != 1
             )
             or (
-                soundtrack is not None
+                has_audio
                 and (
                     audio_duration is None
                     or abs(audio_duration - total_frames / fps) > 0.1
@@ -948,7 +1029,7 @@ def assemble_video_clips(
             raise ValueError(
                 "FFmpeg output failed delivery validation: expected "
                 f"{total_frames} H.264 frames at {fps:g} fps and {width}x{height} with "
-                f"{'AAC audio' if soundtrack is not None else 'no audio'}; got "
+                f"{'AAC audio' if has_audio else 'no audio'}; got "
                 f"{result_metadata['frame_count']} frames at {result_metadata['frame_rate']} "
                 f"fps and {result_metadata['width']}x{result_metadata['height']} "
                 f"(video codec={result_metadata['video_codec']}, "

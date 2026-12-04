@@ -546,6 +546,10 @@ class TaskEngine:
         if soundtrack is not None and not soundtrack.is_file():
             raise FileNotFoundError(f"Director soundtrack not found: {soundtrack}")
 
+        voiceover = Path(plan.voiceover_path).expanduser() if plan.voiceover_path else None
+        if voiceover is not None and not voiceover.is_file():
+            raise FileNotFoundError(f"Director voiceover not found: {voiceover}")
+
         clips: list[tuple[str | Path, int]] = []
         for shot in sorted(plan.shots, key=lambda item: item.start_frame):
             if shot.task_id is None:
@@ -587,11 +591,7 @@ class TaskEngine:
                     + (", drawn on the picture." if plan.burn_in_subtitles else " as a file."),
                     f"Shot transition: {plan.transition.replace('_', ' ')}"
                     + ("; fade in and out." if plan.fade_in_and_out else "."),
-                    (
-                        f"Mix soundtrack {soundtrack.name} to the exact timeline duration."
-                        if soundtrack is not None
-                        else "Keep the final video silent."
-                    ),
+                    _audio_step(soundtrack, voiceover),
                     "Validate final frame count, frame rate, dimensions and audio policy.",
                 ],
             },
@@ -613,6 +613,8 @@ class TaskEngine:
             ffmpeg_executable=self.settings.ffmpeg_executable,
             ffprobe_executable=self.settings.ffprobe_executable,
             soundtrack_path=soundtrack,
+            voiceover_path=voiceover,
+            voiceover_start_frame=plan.voiceover_start_frame,
             titles=plan.titles,
             end_card=plan.end_card,
             transition=plan.transition,
@@ -1072,6 +1074,16 @@ class TaskEngine:
     def _notify(self) -> None:
         if self.on_change is not None:
             self.on_change()
+
+
+def _audio_step(soundtrack: Path | None, voiceover: Path | None) -> str:
+    if soundtrack is not None and voiceover is not None:
+        return f"Mix voiceover {voiceover.name} over soundtrack {soundtrack.name}."
+    if soundtrack is not None:
+        return f"Mix soundtrack {soundtrack.name} to the exact timeline duration."
+    if voiceover is not None:
+        return f"Add voiceover {voiceover.name}."
+    return "Keep the final video silent."
 
 
 def _next_final_video_path(directory: Path, plan_id: str) -> Path:

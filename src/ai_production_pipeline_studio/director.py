@@ -255,6 +255,9 @@ class ProductionPlan(BaseModel):
     final_video_path: str | None = None
     previous_final_videos: list[str] = Field(default_factory=list)
     soundtrack_path: str | None = None
+    # A recording supplied by the user, mixed over any soundtrack.
+    voiceover_path: str | None = Field(default=None, max_length=2000)
+    voiceover_start_frame: int = Field(default=0, ge=0)
     voiceover_segments: list[VoiceoverSegment] = Field(default_factory=list)
     music_and_sfx: list[MusicAndSfxCue] = Field(default_factory=list)
     subtitles: list[SubtitleCue] = Field(default_factory=list, max_length=500)
@@ -315,6 +318,12 @@ class ProductionPlan(BaseModel):
                             f"Subtitle {cue.text!r} and bottom title {title.text!r} are on "
                             "screen together. Start the title line with top: or center:."
                         )
+        return self
+
+    @model_validator(mode="after")
+    def validate_voiceover_start(self) -> ProductionPlan:
+        if self.voiceover_path and self.voiceover_start_frame >= self.target_total_frames:
+            raise ValueError("The voiceover must start before the video ends.")
         return self
 
     @model_validator(mode="after")

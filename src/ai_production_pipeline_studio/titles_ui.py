@@ -30,6 +30,7 @@ from ai_production_pipeline_studio.director import (
     format_title_lines,
     parse_title_lines,
 )
+from ai_production_pipeline_studio.media import check_voiceover
 from ai_production_pipeline_studio.subtitles import (
     format_subtitle_lines,
     parse_srt,
@@ -45,6 +46,8 @@ _FINISHING_FIELDS = (
     "fade_in_and_out",
     "subtitles",
     "burn_in_subtitles",
+    "voiceover_path",
+    "voiceover_start_frame",
 )
 
 
@@ -54,11 +57,18 @@ def finishing_of(plan: ProductionPlan) -> dict[str, Any]:
 
 
 class TitlesDialog(QDialog):
-    """Edit the titles, subtitles, transitions and end card of one Director plan."""
+    """Edit what final assembly adds to one Director plan: text, voice and transitions."""
 
-    def __init__(self, plan: ProductionPlan, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        plan: ProductionPlan,
+        parent: QWidget | None = None,
+        *,
+        ffprobe_executable: Path | None = None,
+    ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Titles, subtitles, transitions and end card")
+        self._ffprobe_executable = ffprobe_executable
+        self.setWindowTitle("Finishing")
         self.setMinimumWidth(520)
         self._plan = plan
         self._frame_rate = Fraction(plan.frame_rate_numerator, plan.frame_rate_denominator)
@@ -124,6 +134,18 @@ class TitlesDialog(QDialog):
         )
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
+        self.voice_path = QLineEdit(plan.voiceover_path or "")
+        self.voice_path.setPlaceholderText("Optional recording (WAV, MP3, M4A or other audio)")
+        browse_voice = QPushButton("Browse…")
+        browse_voice.clicked.connect(self._browse_voice)
+        voice_row = QHBoxLayout()
+        voice_row.addWidget(self.voice_path, 1)
+        voice_row.addWidget(browse_voice)
+        self.voice_start = QDoubleSpinBox()
+        self.voice_start.setRange(0.0, plan.target_duration_seconds)
+        self.voice_start.setDecimals(2)
+        self.voice_start.setSuffix(" seconds")
+        self.voice_start.setValue(float(plan.voiceover_start_frame / self._frame_rate))
         self.tabs = QTabWidget()
         titles_page, titles_form = _page(
             "Titles sit at the bottom unless a line starts with top: or center:."
@@ -149,9 +171,16 @@ class TitlesDialog(QDialog):
         transition_form.addRow("Between shots", self.transition)
         transition_form.addRow("Transition length", self.transition_seconds)
         transition_form.addRow(self.fade_edges)
+        voice_page, voice_form = _page(
+            "Your recording is mixed into the final video. A selected soundtrack is turned "
+            "down while the voice is heard."
+        )
+        voice_form.addRow("Recording", voice_row)
+        voice_form.addRow("Starts at", self.voice_start)
         for page, name in (
             (titles_page, "Titles"),
             (subtitles_page, "Subtitles"),
+            (voice_page, "Voiceover"),
             (card_page, "End card"),
             (transition_page, "Transitions"),
         ):
@@ -181,6 +210,22 @@ class TitlesDialog(QDialog):
         # Replace through the cursor so that Undo restores the earlier text.
         self.subtitle_lines.selectAll()
         self.subtitle_lines.insertPlainText(format_subtitle_lines(cues, self._frame_rate))
+
+    def _browse_voice(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select voiceover",
+            filter="Audio files (*.aac *.aiff *.flac *.m4a *.mp3 *.ogg *.opus *.wav *.wma);;All files (*)",
+        )
+        if path:
+            self.voice_path.setText(path)
+
+    def _voice_start_frame(self) -> int:
+        seconds = round(self.voice_start.value(), 2)
+        current = self._plan.voiceover_start_frame
+        if round(float(current / self._frame_rate), 2) == seconds:
+            return current
+        return round(Fraction(str(seconds)) * self._frame_rate)
 
     def _browse_logo(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -217,7 +262,25 @@ class TitlesDialog(QDialog):
                 ),
                 logo_path=logo or None,
             )
+        voice = self.voice_path.text().strip()
+        voice_start = self._voice_start_frame() if voice else 0
+        if voice:
+            if not Path(voice).is_file():
+                raise ValueError(f"The voiceover file does not exist: {voice}")
+            remaining = self._plan.target_total_frames - voice_start
+            if remaining <= 0:
+                raise ValueError("The voiceover must start before the video ends.")
+            try:
+                check_voiceover(
+                    voice,
+                    available_seconds=float(remaining / self._frame_rate),
+                    ffprobe_executable=self._ffprobe_executable,
+                )
+            except (OSError, RuntimeError) as exc:
+                raise ValueError(str(exc)) from exc
         values = {
+            "voiceover_path": voice or None,
+            "voiceover_start_frame": voice_start,
             "titles": titles,
             "end_card": end_card,
             "transition": self.transition.currentData(),

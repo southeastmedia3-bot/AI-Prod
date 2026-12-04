@@ -511,8 +511,10 @@ class TaskStore:
         fade_in_and_out: bool,
         subtitles: list[SubtitleCue],
         burn_in_subtitles: bool,
+        voiceover_path: str | None,
+        voiceover_start_frame: int,
     ) -> ProductionPlan:
-        """Save titles, subtitles, end card and transitions; assembly must be redone."""
+        """Save text, voiceover, end card and transitions; assembly must be redone."""
         finished = {TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED}
         now = datetime.now(timezone.utc).isoformat()
         with self._connect() as connection:
@@ -531,9 +533,14 @@ class TaskStore:
                 "fade_in_and_out": fade_in_and_out,
                 "subtitles": subtitles,
                 "burn_in_subtitles": burn_in_subtitles,
+                "voiceover_path": voiceover_path,
+                "voiceover_start_frame": voiceover_start_frame,
             }
             if all(getattr(plan, name) == value for name, value in changes.items()):
                 return plan
+            changes["export_spec"] = plan.export_spec.model_copy(
+                update={"audio_requested": bool(plan.soundtrack_path or voiceover_path)}
+            )
             if plan.assembly_task_id is not None:
                 found = connection.execute(
                     "SELECT task_json FROM tasks WHERE task_id = ?", (plan.assembly_task_id,)

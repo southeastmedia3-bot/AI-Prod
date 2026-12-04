@@ -417,11 +417,14 @@ class DirectorPanel(QWidget):
             "tests/test_director_ui.py::test_soundtrack_selection_is_persisted",
             "Removes the selected optional audio source from the plan.",
         )
-        self.titles_button = QPushButton("Titles, subtitles, transitions…")
+        self.titles_button = QPushButton("Finishing…")
+        self.titles_button.setToolTip(
+            "Titles, subtitles, voiceover, end card and transitions added at assembly."
+        )
         self._wire_button(
             self.titles_button,
             "director.edit_titles",
-            "Edit titles, subtitles, transitions and end card",
+            "Edit finishing: text, voiceover, end card and transitions",
             self._edit_titles,
             "tests/test_titles.py::test_saving_titles_after_assembly_allows_a_new_final_video",
             "Saves finishing settings for assembly; an existing final video must be rebuilt.",
@@ -1308,7 +1311,7 @@ class DirectorPanel(QWidget):
                     update={
                         "soundtrack_path": None,
                         "export_spec": plan.export_spec.model_copy(
-                            update={"audio_requested": False}
+                            update={"audio_requested": plan.voiceover_path is not None}
                         ),
                     }
                 )
@@ -1335,7 +1338,9 @@ class DirectorPanel(QWidget):
         if plan is None:
             QMessageBox.warning(self, "Plan unavailable", "The selected plan no longer exists.")
             return
-        dialog = TitlesDialog(plan, self)
+        dialog = TitlesDialog(
+            plan, self, ffprobe_executable=self.settings_provider().ffprobe_executable
+        )
         if dialog.exec() != TitlesDialog.DialogCode.Accepted:
             return
         changed = dialog.values != finishing_of(plan)
@@ -1753,6 +1758,14 @@ class DirectorPanel(QWidget):
                 self, "Logo unavailable", f"The end card logo no longer exists: {logo}"
             )
             return
+        if plan.voiceover_path and not Path(plan.voiceover_path).is_file():
+            QMessageBox.warning(
+                self,
+                "Voiceover unavailable",
+                f"The voiceover file no longer exists: {plan.voiceover_path}",
+            )
+            return
+        has_audio = soundtrack is not None or plan.voiceover_path is not None
         confirmation = QMessageBox(self)
         confirmation.setIcon(QMessageBox.Icon.Question)
         confirmation.setWindowTitle("Review shots before assembly")
@@ -1775,8 +1788,8 @@ class DirectorPanel(QWidget):
         confirmation.setInformativeText(
             "".join(f"{note}\n" for note in notes)
             + ("\n" if notes else "")
-            + f"Then assemble a {'soundtracked' if soundtrack is not None else 'silent'} "
-            f"{plan.target_duration_seconds:g}-second H.264 MP4 at {plan.resolution} and "
+            + f"Then assemble a {plan.target_duration_seconds:g}-second H.264 MP4 "
+            f"{'with sound' if has_audio else 'without sound'} at {plan.resolution} and "
             f"{plan.target_frame_rate} fps. "
             + (
                 "The soundtrack will be looped or trimmed to fit and faded out over "
@@ -1812,11 +1825,9 @@ class DirectorPanel(QWidget):
                 f"Assemble the completed video clips for Director plan {plan.plan_id} "
                 f"into a {plan.target_total_frames}-frame H.264 MP4. "
                 "The user confirmed visual review of every generated shot before assembly."
-                + (
-                    f" Add soundtrack: {soundtrack}."
-                    if soundtrack is not None
-                    else " Export without audio."
-                )
+                + (f" Add soundtrack: {soundtrack}." if soundtrack is not None else "")
+                + (f" Add voiceover: {plan.voiceover_path}." if plan.voiceover_path else "")
+                + ("" if has_audio else " Export without audio.")
             ),
             kind=TaskKind.VIDEO_ASSEMBLY,
             dependencies=dependencies,
@@ -1894,6 +1905,7 @@ def _has_finishing(plan: ProductionPlan) -> bool:
     return (
         bool(plan.titles)
         or bool(plan.subtitles)
+        or plan.voiceover_path is not None
         or plan.end_card is not None
         or plan.transition != "cut"
         or plan.fade_in_and_out
@@ -1919,6 +1931,11 @@ def _describe_finishing(plan: ProductionPlan) -> str:
         parts.append(f"{name} of {length} s between shots")
     if plan.fade_in_and_out:
         parts.append(f"{length} s fade in and out")
+    if plan.voiceover_path:
+        parts.append(
+            f"voiceover “{Path(plan.voiceover_path).name}” from "
+            f"{format_seconds(plan.voiceover_start_frame, frame_rate)} s"
+        )
     if plan.subtitles:
         where = "drawn on the picture" if plan.burn_in_subtitles else "as an .srt file only"
         parts.append(f"{len(plan.subtitles)} subtitle(s) {where}")
