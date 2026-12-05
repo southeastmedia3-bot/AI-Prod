@@ -3,6 +3,7 @@ wan22_project:
   diffusion_models: models/wan2.2/diffusion_models/
   text_encoders: models/wan2.2/text_encoders/
   vae: models/wan2.2/vae/
+  loras: models/wan2.2/loras/
 
 qwen_image_project:
   base_path: ..

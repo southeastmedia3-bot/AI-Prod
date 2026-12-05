@@ -1009,6 +1009,7 @@ class TaskEngine:
                     if generation_frame_count is not None and source_frame_count is not None
                     else 0
                 ),
+                interpolate=workflow_spec.interpolate_frames,
                 ffmpeg_executable=self.settings.ffmpeg_executable,
                 ffprobe_executable=self.settings.ffprobe_executable,
                 cancel_event=cancellation,

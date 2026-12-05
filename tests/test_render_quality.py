@@ -98,3 +98,33 @@ def test_release_asks_ollama_to_unload(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_release_never_contacts_a_remote_server() -> None:
     assert not qwen.release_qwen_model(base_url="http://example.com/v1", model="m")
+
+
+@pytest.mark.skipif(find_media_executable("ffmpeg") is None, reason="FFmpeg is not installed")
+def test_slower_clips_gain_new_frames_when_interpolated(tmp_path: Path) -> None:
+    import subprocess
+
+    ffmpeg = str(find_media_executable("ffmpeg"))
+    source = tmp_path / "clip.mp4"
+    subprocess.run(
+        [
+            ffmpeg, "-v", "error", "-f", "lavfi", "-i", "testsrc=size=128x128:rate=16",
+            "-frames:v", "33", "-pix_fmt", "yuv420p", str(source),
+        ],
+        check=True,
+    )
+    spec = load_workflow_spec(CONFIG / "wan2.2_i2v_14b_4step_api.json")
+
+    result = normalize_video_clip(
+        source,
+        expected_frame_count=48,
+        frame_rate_numerator=24,
+        frame_rate_denominator=1,
+        source_frame_rate=16,
+        expected_source_frame_count=32,
+        max_surplus_frames=1,
+        interpolate=spec.interpolate_frames,
+    )
+
+    assert spec.interpolate_frames
+    assert result["frame_count"] == 48

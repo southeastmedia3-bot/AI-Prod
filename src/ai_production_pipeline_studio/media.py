@@ -492,6 +492,7 @@ def normalize_video_clip(
     source_frame_rate: float | None = None,
     expected_source_frame_count: int | None = None,
     max_surplus_frames: int = 0,
+    interpolate: bool = False,
     ffmpeg_executable: str | Path | None = None,
     ffprobe_executable: str | Path | None = None,
     cancel_event: threading.Event | None = None,
@@ -568,9 +569,14 @@ def normalize_video_clip(
         f".{destination.stem}.{uuid.uuid4().hex}.tmp{destination.suffix}"
     )
     fps_text = f"{frame_rate_numerator}/{frame_rate_denominator}"
+    rate_filter = (
+        f"minterpolate=fps={fps_text}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1"
+        if interpolate and source_fps < fps
+        else f"fps=fps={fps_text}:round=near"
+    )
     filter_graph = (
         f"tpad=stop_mode=clone:stop={max(missing_frames, 0)},"
-        f"fps=fps={fps_text}:round=near,"
+        f"{rate_filter},"
         f"tpad=stop_mode=clone:stop={expected_frame_count},"
         f"trim=end_frame={expected_frame_count},setpts=PTS-STARTPTS"
     )

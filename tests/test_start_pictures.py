@@ -64,7 +64,8 @@ def shown(app, monkeypatch):
 
 def test_each_text_workflow_pairs_with_a_start_picture_workflow(tmp_path) -> None:
     assert start_image_workflow(DRAFT) == GUIDED_DRAFT
-    assert start_image_workflow(FULL) == GUIDED_FULL
+    # Full-quality picture shots use the 14B workflow, which declares itself for them.
+    assert start_image_workflow(FULL) == CONFIG / "wan2.2_i2v_14b_4step_api.json"
     assert start_image_workflow(GUIDED_FULL) == GUIDED_FULL
     spec = load_workflow_spec(GUIDED_DRAFT)
     assert (spec.image_input.node_id, spec.image_input.input_name) == ("59", "image")

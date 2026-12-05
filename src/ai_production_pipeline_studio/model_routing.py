@@ -62,26 +62,34 @@ def workflow_choices(
 def start_image_workflow(base: Path) -> Path:
     """Return the version of a workflow that can begin a clip from a picture.
 
-    That is the workflow itself if it takes a picture, otherwise a file in the same
-    folder with the same quality and a profile family that differs only in its suffix.
+    That is the workflow itself if it takes a picture. Otherwise it is a file in the
+    same folder with the same quality: preferably one that declares
+    ``start_picture_for`` this profile, else one whose profile family differs only in
+    its suffix.
     """
     spec = load_workflow_spec(base)
     if spec.image_input is not None:
         return base
     if spec.profile_family is not None:
         stem = spec.profile_family.rsplit("-", 1)[0]
+        same_family: Path | None = None
         for sibling in sorted(base.parent.glob("*.json")):
             try:
                 other = load_workflow_spec(sibling)
             except (ComfyUIConnectionError, OSError, ValueError):
                 continue
             if (
-                other.image_input is not None
-                and other.output_type == spec.output_type
-                and other.profile_quality == spec.profile_quality
-                and (other.profile_family or "").rsplit("-", 1)[0] == stem
+                other.image_input is None
+                or other.output_type != spec.output_type
+                or other.profile_quality != spec.profile_quality
             ):
+                continue
+            if other.start_picture_for == stem:
                 return sibling
+            if same_family is None and (other.profile_family or "").rsplit("-", 1)[0] == stem:
+                same_family = sibling
+        if same_family is not None:
+            return same_family
     raise ValueError(
         f"No matching workflow that starts from a picture was found beside {base.name}. "
         "Set the shot to 'Text only' or add an image-guided workflow with the same profile."

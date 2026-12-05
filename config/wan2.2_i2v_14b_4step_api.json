@@ -1,0 +1,258 @@
+{
+  "workflow": {
+    "37": {
+      "class_type": "UNETLoader",
+      "inputs": {
+        "unet_name": "wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors",
+        "weight_dtype": "default"
+      }
+    },
+    "36": {
+      "class_type": "UNETLoader",
+      "inputs": {
+        "unet_name": "wan2.2_i2v_low_noise_14B_fp8_scaled.safetensors",
+        "weight_dtype": "default"
+      }
+    },
+    "41": {
+      "class_type": "LoraLoaderModelOnly",
+      "inputs": {
+        "model": [
+          "37",
+          0
+        ],
+        "lora_name": "wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors",
+        "strength_model": 1.0
+      }
+    },
+    "40": {
+      "class_type": "LoraLoaderModelOnly",
+      "inputs": {
+        "model": [
+          "36",
+          0
+        ],
+        "lora_name": "wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors",
+        "strength_model": 1.0
+      }
+    },
+    "48": {
+      "class_type": "ModelSamplingSD3",
+      "inputs": {
+        "model": [
+          "41",
+          0
+        ],
+        "shift": 5.0
+      }
+    },
+    "47": {
+      "class_type": "ModelSamplingSD3",
+      "inputs": {
+        "model": [
+          "40",
+          0
+        ],
+        "shift": 5.0
+      }
+    },
+    "38": {
+      "class_type": "CLIPLoader",
+      "inputs": {
+        "clip_name": "umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+        "type": "wan",
+        "device": "default"
+      }
+    },
+    "39": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "wan_2.1_vae.safetensors"
+      }
+    },
+    "6": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "text": "Cinematic premium wireless headphones commercial. Preserve the exact same generic unbranded graphite over-ear headphones shown in the starting image: identical arched padded headband, two circular earcups, machined titanium trim and proportions. A slow, elegant three-quarter product turntable reveal in a clean dark midnight-blue product studio. Crisp realistic product edges, sharp machined materials, soft warm key light and cool blue rim lighting. Keep the product fully visible, centered, well lit and recognizable throughout. Smooth deliberate motion, no scene change.",
+        "clip": [
+          "38",
+          0
+        ]
+      }
+    },
+    "7": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "text": "色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走, overexposed, blown-out highlights, washed out, faded colours, different product, changed shape, missing parts, extra parts, warped geometry, duplicated product, blurry, soft focus, flicker, jitter, extreme camera movement, scene change, text, watermark",
+        "clip": [
+          "38",
+          0
+        ]
+      }
+    },
+    "59": {
+      "class_type": "LoadImage",
+      "inputs": {
+        "image": "headphones-cg-reference.png"
+      }
+    },
+    "55": {
+      "class_type": "WanImageToVideo",
+      "inputs": {
+        "positive": [
+          "6",
+          0
+        ],
+        "negative": [
+          "7",
+          0
+        ],
+        "vae": [
+          "39",
+          0
+        ],
+        "width": 1280,
+        "height": 704,
+        "length": 81,
+        "batch_size": 1,
+        "start_image": [
+          "59",
+          0
+        ]
+      }
+    },
+    "3": {
+      "class_type": "KSamplerAdvanced",
+      "inputs": {
+        "model": [
+          "48",
+          0
+        ],
+        "positive": [
+          "55",
+          0
+        ],
+        "negative": [
+          "55",
+          1
+        ],
+        "latent_image": [
+          "55",
+          2
+        ],
+        "add_noise": "enable",
+        "noise_seed": 0,
+        "steps": 4,
+        "cfg": 1.0,
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "start_at_step": 0,
+        "end_at_step": 2,
+        "return_with_leftover_noise": "enable"
+      }
+    },
+    "4": {
+      "class_type": "KSamplerAdvanced",
+      "inputs": {
+        "model": [
+          "47",
+          0
+        ],
+        "positive": [
+          "55",
+          0
+        ],
+        "negative": [
+          "55",
+          1
+        ],
+        "latent_image": [
+          "3",
+          0
+        ],
+        "add_noise": "disable",
+        "noise_seed": 0,
+        "steps": 4,
+        "cfg": 1.0,
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "start_at_step": 2,
+        "end_at_step": 4,
+        "return_with_leftover_noise": "disable"
+      }
+    },
+    "8": {
+      "class_type": "VAEDecode",
+      "inputs": {
+        "samples": [
+          "4",
+          0
+        ],
+        "vae": [
+          "39",
+          0
+        ]
+      }
+    },
+    "57": {
+      "class_type": "CreateVideo",
+      "inputs": {
+        "images": [
+          "8",
+          0
+        ],
+        "fps": 16
+      }
+    },
+    "58": {
+      "class_type": "SaveVideo",
+      "inputs": {
+        "video": [
+          "57",
+          0
+        ],
+        "filename_prefix": "wan22_i2v_14b/shot",
+        "format": "mp4",
+        "format.codec": "h264"
+      }
+    }
+  },
+  "prompt_inputs": {
+    "positive": {
+      "node_id": "6",
+      "input": "text"
+    },
+    "negative": {
+      "node_id": "7",
+      "input": "text"
+    }
+  },
+  "output_type": "video",
+  "image_input": {
+    "node_id": "59",
+    "input": "image"
+  },
+  "profile": {
+    "family": "wan22-i2v-14b-image",
+    "quality": "full"
+  },
+  "seed_input": {
+    "node_id": "3",
+    "input": "noise_seed"
+  },
+  "generation_frame_rate": 16,
+  "frame_count_step": 4,
+  "negative_mode": "append",
+  "interpolate_frames": true,
+  "start_picture_for": "wan22-ti2v-5b",
+  "video_inputs": {
+    "frame_count": {
+      "node_id": "55",
+      "input": "length"
+    },
+    "frame_rate": {
+      "node_id": "57",
+      "input": "fps"
+    }
+  }
+}

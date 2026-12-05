@@ -70,6 +70,10 @@ class ComfyWorkflowSpec:
     frame_count_step: int | None = None
     # A task's negative prompt is added to the workflow's own instead of replacing it.
     append_negative: bool = False
+    # Synthesize in-between frames, rather than repeat them, when raising the frame rate.
+    interpolate_frames: bool = False
+    # A profile family stem whose picture-started shots should use this workflow.
+    start_picture_for: str | None = None
 
 
 @dataclass(frozen=True)
@@ -173,6 +177,20 @@ def load_workflow_spec(path: Path) -> ComfyWorkflowSpec:
             "Workflow negative_mode must be either 'replace' or 'append'.",
             category="invalid_workflow",
         )
+    interpolate_frames = payload.get("interpolate_frames", False)
+    if type(interpolate_frames) is not bool:
+        raise ComfyUIConnectionError(
+            "Workflow interpolate_frames must be true or false.",
+            category="invalid_workflow",
+        )
+    start_picture_for = payload.get("start_picture_for")
+    if start_picture_for is not None and (
+        not isinstance(start_picture_for, str) or not start_picture_for or image_input is None
+    ):
+        raise ComfyUIConnectionError(
+            "Workflow start_picture_for must be a profile name on a workflow with an image_input.",
+            category="invalid_workflow",
+        )
     spec = ComfyWorkflowSpec(
         payload["workflow"],
         positive,
@@ -187,6 +205,8 @@ def load_workflow_spec(path: Path) -> ComfyWorkflowSpec:
         image_input,
         frame_count_step,
         negative_mode == "append",
+        interpolate_frames,
+        start_picture_for,
     )
     nodes = _validate_api_workflow(spec.workflow)
     _validate_binding_in_workflow(nodes, positive, "positive")

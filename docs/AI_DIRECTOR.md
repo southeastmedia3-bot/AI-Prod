@@ -222,6 +222,18 @@ text-to-video and image-to-video at up to 720p; the official Wan model page
 describes 24-fps generation. The Studio workflow sets the saved clip's frame
 rate from the exact timeline plan.
 
+At full quality, shots that start from a picture use
+`config/wan2.2_i2v_14b_4step_api.json` (Wan2.2 I2V 14B with 4-step LoRAs), which
+declares `start_picture_for`. It needs the two 14B diffusion models in
+`models/wan2.2/diffusion_models`, the two LoRAs in `models/wan2.2/loras` and
+`wan_2.1_vae.safetensors` in `models/wan2.2/vae`; remove that line to return to 5B.
+It renders at 16 fps and `interpolate_frames` synthesizes the in-between frames.
+It runs at CFG 1, so negative prompts have no effect. Wording about moving lights
+produced glowing outlines in testing; ask for steady lighting. Text-only shots and
+drafts stay on 5B.
+On an RTX 3090, three consecutive 2-second 14B shots took 847 s and peaked at
+24.1 GB of the 24 GB GPU memory and 83 C, heavier than 5B.
+
 For quick drafts, `config/wan2.2_ti2v_video_fast_preview_api.json` keeps the
 planned clip frame counts and frame rate but renders at 960x544 with 16 sampling
 steps (one 2-second test shot took 88 s on an RTX 3090, against 197 s at full quality). This substantially reduces render cost; expect less fine detail and
