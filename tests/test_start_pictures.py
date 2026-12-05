@@ -374,3 +374,86 @@ def test_the_engine_sends_the_previous_shots_last_frame(tmp_path, monkeypatch) -
     assert name == f"studio_start_{follower.task_id}.png"
     assert submitted[0]["image_name"] == name
     assert submitted[0]["image_binding"].node_id == "59"
+
+
+def test_a_new_picture_is_drawn_before_the_clip_starts_from_it(shown, tmp_path) -> None:
+    panel, store = _panel(tmp_path)
+    _starts_from(panel, 1, "generated")
+    _select(panel, 1)
+    panel.picture_prompt.setText("A porcelain cup on an oak table")
+    panel.picture_prompt.editingFinished.emit()
+
+    panel._request_approval()
+    keyframe = panel.pending_picture_workflow()
+    assert keyframe.name == "z_image_turbo_keyframe_api.json"
+    plan = _approve(panel)
+    clip = store.get_task(plan.shots[1].task_id)
+    drawing = store.get_task(clip.start_from_task_id)
+    assert drawing.kind is TaskKind.COMFYUI_GENERATION
+    assert drawing.positive_prompt == "A porcelain cup on an oak table"
+    assert drawing.workflow_file == keyframe
+    assert clip.dependencies == [drawing.task_id]
+    assert clip.workflow_file == GUIDED_DRAFT
+    assert "Drawing a new start picture first: shot 2" in shown["questions"][-1]
+    assert shown["warnings"] == []
+
+    for shot in plan.shots:
+        task = store.get_task(shot.task_id)
+        if task.start_from_task_id:
+            _complete(store, task.start_from_task_id, _photo(tmp_path))
+        _complete(store, task.task_id, tmp_path / "clip.mp4")
+    panel.refresh_current_plan()
+    _select(panel, 1)
+    panel._regenerate_selected_shot()
+    retake = store.get_director_plan(plan.plan_id).shots[1]
+    redrawn = store.get_task(store.get_task(retake.task_id).start_from_task_id)
+    assert redrawn.task_id != drawing.task_id
+    assert redrawn.positive_prompt == drawing.positive_prompt
+
+
+def test_the_engine_sends_a_drawn_picture_as_it_is(tmp_path) -> None:
+    store = TaskStore(tmp_path / "studio.sqlite3")
+    drawing = ProductionTask(title="picture", kind=TaskKind.COMFYUI_GENERATION)
+    clip = ProductionTask(
+        title="clip",
+        kind=TaskKind.COMFYUI_VIDEO_GENERATION,
+        start_from_task_id=drawing.task_id,
+        dependencies=[drawing.task_id],
+        expected_frame_count=48,
+        expected_frame_rate_numerator=24,
+        expected_frame_rate_denominator=1,
+    )
+    store.add_task(drawing)
+    store.add_task(clip)
+    picture = _photo(tmp_path)
+    store.transition(drawing.task_id, TaskStatus.PLANNING, message="x")
+    for status in (TaskStatus.READY, TaskStatus.RUNNING, TaskStatus.VERIFYING):
+        store.transition(drawing.task_id, status, message="x")
+    store.transition(drawing.task_id, TaskStatus.COMPLETED, message="done",
+                     updates={"output_artifacts": [picture]})
+    sent = []
+    engine = TaskEngine(store, AppSettings(data_dir=tmp_path))
+    client = type("Client", (), {"upload_image": lambda _s, path, name: sent.append(path) or name})()
+
+    name = engine._upload_start_image(client, clip, load_workflow_spec(GUIDED_FULL))
+
+    assert sent == [picture]
+    assert name == f"studio_start_{clip.task_id}.png"
+
+
+def test_planned_shots_start_from_drawn_pictures_and_parts_of_one_action_continue(
+    shown, tmp_path
+) -> None:
+    panel, store = _panel(tmp_path)
+    plan = store.get_director_plan(panel.current_plan_id)
+    beats = ["a", "a", "b"]
+    shots = [
+        shot.model_copy(update={"visual_beat_id": beat, "picture_prompt": "A cup."})
+        for shot, beat in zip(plan.shots, beats)
+    ]
+    planned = plan.model_copy(update={"shots": shots})
+
+    starts = [shot.start_image for shot in panel._with_drawn_starts(planned).shots]
+
+    assert starts == ["generated", "previous", "generated"]
+    assert [s.start_image for s in panel._with_drawn_starts(plan).shots] == ["none"] * 3

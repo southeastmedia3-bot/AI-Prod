@@ -91,8 +91,10 @@ class ShotPlan(BaseModel):
     render_profile: str | None = None
     quality_warnings: list[str] = Field(default_factory=list)
     # What the video clip begins with: nothing, a photo, or the previous shot's end.
-    start_image: Literal["none", "photo", "previous"] = "none"
+    start_image: Literal["none", "photo", "previous", "generated"] = "none"
     start_image_path: str | None = Field(default=None, max_length=2000)
+    # What a newly drawn start picture should show; the shot prompt is used if empty.
+    picture_prompt: str = Field(default="", max_length=20_000)
 
     @model_validator(mode="after")
     def frame_range_matches_duration(self) -> ShotPlan:

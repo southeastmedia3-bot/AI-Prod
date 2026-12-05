@@ -96,6 +96,28 @@ def start_image_workflow(base: Path) -> Path:
     )
 
 
+def start_picture_workflow(settings: AppSettings, video_workflow: Path) -> Path:
+    """Return the image workflow that draws start pictures for a video workflow.
+
+    The configured image workflow wins. Otherwise it is a file beside the video
+    workflow that declares ``makes_start_pictures``.
+    """
+    configured = settings.comfyui_image_workflow_file
+    if configured is not None:
+        return configured
+    for sibling in sorted(video_workflow.parent.glob("*.json")):
+        try:
+            spec = load_workflow_spec(sibling)
+        except (ComfyUIConnectionError, OSError, ValueError):
+            continue
+        if spec.makes_start_pictures:
+            return sibling
+    raise ValueError(
+        "No picture workflow was found. Configure a ComfyUI image workflow, or choose "
+        "another starting picture for the shot."
+    )
+
+
 def workflow_for_output(
     settings: AppSettings,
     output_type: WorkflowOutput,

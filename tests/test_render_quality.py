@@ -7,6 +7,7 @@ import pytest
 
 from ai_production_pipeline_studio import qwen
 from ai_production_pipeline_studio.integrations.comfyui import (
+    ComfyUIConnectionError,
     combined_negative_prompt,
     load_workflow_spec,
     renderable_frame_count,
@@ -113,8 +114,6 @@ def test_slower_clips_gain_new_frames_when_interpolated(tmp_path: Path) -> None:
         ],
         check=True,
     )
-    spec = load_workflow_spec(CONFIG / "wan2.2_i2v_14b_4step_api.json")
-
     result = normalize_video_clip(
         source,
         expected_frame_count=48,
@@ -123,8 +122,27 @@ def test_slower_clips_gain_new_frames_when_interpolated(tmp_path: Path) -> None:
         source_frame_rate=16,
         expected_source_frame_count=32,
         max_surplus_frames=1,
-        interpolate=spec.interpolate_frames,
+        interpolate=True,
     )
 
-    assert spec.interpolate_frames
     assert result["frame_count"] == 48
+    # The 14B workflow makes its in-between frames itself instead.
+    spec = load_workflow_spec(CONFIG / "wan2.2_i2v_14b_4step_api.json")
+    assert (spec.output_frame_multiplier, spec.interpolate_frames) == (3, False)
+
+
+def test_a_workflow_that_adds_frames_itself_declares_its_multiplier(tmp_path) -> None:
+    source = json.loads(
+        (Path(__file__).resolve().parents[1] / "config" / "wan2.2_i2v_14b_4step_api.json")
+        .read_text(encoding="utf-8")
+    )
+    path = tmp_path / "finishing.json"
+    path.write_text(json.dumps({**source, "output_frame_multiplier": 3}), encoding="utf-8")
+    assert load_workflow_spec(path).output_frame_multiplier == 3
+
+    for wrong in (0, 5, True, "3"):
+        path.write_text(
+            json.dumps({**source, "output_frame_multiplier": wrong}), encoding="utf-8"
+        )
+        with pytest.raises(ComfyUIConnectionError, match="output_frame_multiplier"):
+            load_workflow_spec(path)

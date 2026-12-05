@@ -59,6 +59,9 @@ from ai_production_pipeline_studio.tasks import (
 logger = logging.getLogger(__name__)
 
 
+_PICTURE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+
+
 class TaskEngine:
     """Single-worker, restart-aware executor for local production tasks."""
 
@@ -707,27 +710,38 @@ class TaskEngine:
             source = self.store.get_task(task.start_from_task_id)
             if source is None or source.status is not TaskStatus.COMPLETED:
                 raise RuntimeError("The take this shot continues from is not completed.")
-            clips = [
-                path
-                for path in source.output_artifacts
-                if probe_media_file(path, ffprobe_executable=self.settings.ffprobe_executable)[
-                    "has_video"
+            if source.kind is TaskKind.COMFYUI_GENERATION:
+                # A picture drawn for this shot is used as it is.
+                drawn = [
+                    path
+                    for path in source.output_artifacts
+                    if path.suffix.lower() in _PICTURE_SUFFIXES
                 ]
-            ]
-            if len(clips) != 1:
-                raise RuntimeError("The take this shot continues from has no single video clip.")
-            picture = extract_last_frame(
-                clips[0],
-                output_path=self.settings.data_dir / "start_frames" / f"{task.task_id}.png",
-                ffmpeg_executable=self.settings.ffmpeg_executable,
-                ffprobe_executable=self.settings.ffprobe_executable,
-            )
+                if len(drawn) != 1:
+                    raise RuntimeError("The start picture task has no single picture.")
+                picture = drawn[0]
+            else:
+                clips = [
+                    path
+                    for path in source.output_artifacts
+                    if probe_media_file(path, ffprobe_executable=self.settings.ffprobe_executable)[
+                        "has_video"
+                    ]
+                ]
+                if len(clips) != 1:
+                    raise RuntimeError("The take this shot continues from has no single video clip.")
+                picture = extract_last_frame(
+                    clips[0],
+                    output_path=self.settings.data_dir / "start_frames" / f"{task.task_id}.png",
+                    ffmpeg_executable=self.settings.ffmpeg_executable,
+                    ffprobe_executable=self.settings.ffprobe_executable,
+                )
         else:
             picture = task.start_image_path
             if not picture.is_file():
                 raise FileNotFoundError(f"Start photo not found: {picture}")
         suffix = picture.suffix.lower()
-        if suffix not in {".png", ".jpg", ".jpeg", ".webp", ".bmp"}:
+        if suffix not in _PICTURE_SUFFIXES:
             suffix = ".png"
         return client.upload_image(picture, f"studio_start_{task.task_id}{suffix}")
 
@@ -889,7 +903,9 @@ class TaskEngine:
                 else None
             ),
             frame_rate=(
-                generation_frame_rate
+                generation_frame_rate * workflow_spec.output_frame_multiplier
+                if generation_frame_rate is not None
+                else None
             ),
             frame_rate_binding=(
                 workflow_spec.frame_rate_input
@@ -993,20 +1009,30 @@ class TaskEngine:
                     f"found {len(video_outputs)}."
                 )
             source_video, _ = video_outputs[0]
+            multiplier = workflow_spec.output_frame_multiplier
+            raw_frame_count = (
+                (generation_frame_count - 1) * multiplier + 1
+                if generation_frame_count is not None
+                else None
+            )
             video = normalize_video_clip(
                 source_video,
                 expected_frame_count=expected_frame_count,
                 frame_rate_numerator=expected_fps_numerator,
                 frame_rate_denominator=expected_fps_denominator,
-                source_frame_rate=workflow_spec.generation_frame_rate,
+                source_frame_rate=(
+                    workflow_spec.generation_frame_rate * multiplier
+                    if workflow_spec.generation_frame_rate is not None
+                    else None
+                ),
                 expected_source_frame_count=(
-                    source_frame_count
+                    source_frame_count * multiplier
                     if workflow_spec.generation_frame_rate is not None
                     else None
                 ),
                 max_surplus_frames=(
-                    generation_frame_count - source_frame_count
-                    if generation_frame_count is not None and source_frame_count is not None
+                    max(raw_frame_count - source_frame_count * multiplier, 0)
+                    if raw_frame_count is not None and source_frame_count is not None
                     else 0
                 ),
                 interpolate=workflow_spec.interpolate_frames,

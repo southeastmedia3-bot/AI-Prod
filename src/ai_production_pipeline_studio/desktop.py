@@ -1585,9 +1585,10 @@ class StudioWindow(QMainWindow):
         settings = self.settings
         pinned = self.director_panel.pending_workflow()
         start_workflow = self.director_panel.pending_start_workflow()
+        picture_workflow = self.director_panel.pending_picture_workflow()
         worker = Worker(
             lambda: self._director_workflow_preflight(
-                settings, output_type, pinned, start_workflow
+                settings, output_type, pinned, start_workflow, picture_workflow
             ),
             "AI Director ComfyUI preflight",
         )
@@ -1602,6 +1603,7 @@ class StudioWindow(QMainWindow):
         output_type: WorkflowOutput,
         pinned_workflow: Path | None = None,
         start_workflow: Path | None = None,
+        picture_workflow: Path | None = None,
     ) -> str:
         try:
             workflow_path = pinned_workflow or workflow_for_output(settings, output_type)
@@ -1672,9 +1674,10 @@ class StudioWindow(QMainWindow):
             )
             health = client.health_check()
             missing_nodes = client.validate_workflow(spec.workflow)
-            if start_workflow is not None:
-                start_nodes = client.validate_workflow(load_workflow_spec(start_workflow).workflow)
-                missing_nodes = sorted({*missing_nodes, *start_nodes})
+            for extra in (start_workflow, picture_workflow):
+                if extra is not None:
+                    extra_nodes = client.validate_workflow(load_workflow_spec(extra).workflow)
+                    missing_nodes = sorted({*missing_nodes, *extra_nodes})
         except (ComfyUIConnectionError, OSError) as exc:
             return json.dumps({"ready": False, "detail": f"{type(exc).__name__}: {exc}"})
         if missing_nodes:

@@ -29,6 +29,7 @@ def _response_for(plan) -> dict[str, object]:
                 "camera_movement": "Slow push-in",
                 "prompt": f"Storyboard prompt {shot.order}.",
                 "negative_prompt": "text, watermark",
+                "picture_prompt": f"Still {shot.order}.",
                 "continuity_notes": "Keep lighting consistent.",
                 "acceptance_criteria": ["Clear readable subject."],
             }
@@ -227,3 +228,28 @@ Studio hero shot with end-card space (23–30s)."""
     assert [
         (shot.start_frame, shot.end_frame) for shot in updated.shots
     ] == [(shot.start_frame, shot.end_frame) for shot in plan.shots]
+
+
+@pytest.mark.parametrize("empty_replies", [1, 2])
+def test_an_empty_qwen_reply_is_asked_for_once_more(monkeypatch, empty_replies) -> None:
+    plan = build_production_plan(brief="A film about a clay vase.", duration_seconds=4)
+    replies = [""] * empty_replies + [json.dumps(_response_for(plan))]
+    asked = []
+
+    def fake_urlopen(request, timeout):
+        content = replies[len(asked)]
+        asked.append(request)
+        return _FakeResponse(
+            json.dumps({"choices": [{"message": {"content": content}}]}).encode()
+        )
+
+    monkeypatch.setattr("ai_production_pipeline_studio.qwen.urllib.request.urlopen", fake_urlopen)
+    arguments = {"base_url": "http://127.0.0.1:1234/v1", "model": "q", "timeout_seconds": 5}
+
+    if empty_replies == 1:
+        updated = create_qwen_shot_plan(plan, **arguments)
+        assert updated.shots[0].picture_prompt == "Still 1."
+    else:
+        with pytest.raises(ValueError, match="empty reply twice"):
+            create_qwen_shot_plan(plan, **arguments)
+    assert len(asked) == 2

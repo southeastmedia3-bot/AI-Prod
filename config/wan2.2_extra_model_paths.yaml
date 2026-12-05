@@ -10,3 +10,13 @@ qwen_image_project:
   diffusion_models: models/qwen-image/diffusion_models/
   text_encoders: models/qwen-image/text_encoders/
   vae: models/qwen-image/vae/
+
+z_image_project:
+  base_path: ..
+  diffusion_models: models/z-image/diffusion_models/
+  text_encoders: models/z-image/text_encoders/
+  vae: models/z-image/vae/
+
+finishing_project:
+  base_path: ..
+  frame_interpolation: models/finishing/frame_interpolation/

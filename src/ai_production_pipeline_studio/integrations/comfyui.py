@@ -74,6 +74,11 @@ class ComfyWorkflowSpec:
     interpolate_frames: bool = False
     # A profile family stem whose picture-started shots should use this workflow.
     start_picture_for: str | None = None
+    # An image workflow whose pictures video shots may start from.
+    makes_start_pictures: bool = False
+    # The workflow itself puts in-between frames in: n rendered frames leave it as
+    # (n - 1) * multiplier + 1 frames at multiplier times the generation frame rate.
+    output_frame_multiplier: int = 1
 
 
 @dataclass(frozen=True)
@@ -191,6 +196,21 @@ def load_workflow_spec(path: Path) -> ComfyWorkflowSpec:
             "Workflow start_picture_for must be a profile name on a workflow with an image_input.",
             category="invalid_workflow",
         )
+    makes_start_pictures = payload.get("makes_start_pictures", False)
+    if type(makes_start_pictures) is not bool or (makes_start_pictures and output_type != "image"):
+        raise ComfyUIConnectionError(
+            "Workflow makes_start_pictures must be true or false, on an image workflow.",
+            category="invalid_workflow",
+        )
+    output_frame_multiplier = payload.get("output_frame_multiplier", 1)
+    if type(output_frame_multiplier) is not int or not (
+        output_frame_multiplier == 1
+        or (2 <= output_frame_multiplier <= 4 and generation_frame_rate is not None)
+    ):
+        raise ComfyUIConnectionError(
+            "Workflow output_frame_multiplier must be 1 to 4, with a generation_frame_rate.",
+            category="invalid_workflow",
+        )
     spec = ComfyWorkflowSpec(
         payload["workflow"],
         positive,
@@ -207,6 +227,8 @@ def load_workflow_spec(path: Path) -> ComfyWorkflowSpec:
         negative_mode == "append",
         interpolate_frames,
         start_picture_for,
+        makes_start_pictures,
+        output_frame_multiplier,
     )
     nodes = _validate_api_workflow(spec.workflow)
     _validate_binding_in_workflow(nodes, positive, "positive")

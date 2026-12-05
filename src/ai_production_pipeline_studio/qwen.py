@@ -33,12 +33,30 @@ _VIDEO_PROMPT_GUIDE = (
     "Every shot needs gentle visible motion from the subject, the camera or the light; "
     "never ask for a frozen, static or locked-off picture. Prefer camera or subject "
     "motion and keep the lighting steady, without lights sweeping or gliding along the "
-    "subject. Keep the whole subject "
+    "subject. When the subject is a rigid object, move the camera and leave the object "
+    "unchanged in shape and position; never ask its parts to rotate, bend or fold. "
+    "Keep the whole subject "
     "inside the frame unless the shot is a close-up. Ask for balanced exposure with "
     "visible detail in the highlights and clear contrast between subject and "
     "background; even for a bright scene, never stack words such as bright, white, "
     "glowing or high-key. Describe only what should be seen, without 'no ...' phrases. "
     "The negative_prompt lists at most eight short unwanted things specific to the shot. "
+    "Give each shot one simple, physically easy action that fits a few seconds. Avoid "
+    "pouring that must fill a container, many small objects falling, and busy hand "
+    "work, because video models render them badly. Keep steam, smoke and splashes "
+    "faint and away from faces. "
+)
+
+_PICTURE_PROMPT_GUIDE = (
+    "Each picture_prompt describes the still first frame of its shot as a photograph, in "
+    "50 to 90 words: the subject with its shape, materials and colours; its pose and "
+    "place in the frame; the setting; the lighting with the side it comes from; the lens "
+    "and depth of field. Describe one frozen moment, with no motion or camera movement. "
+    "Choose one subject description, one setting description and one lighting "
+    "description for the whole film and repeat them word for word wherever they appear, "
+    "including which side the window or key light is on and every visible detail such as "
+    "a handle. Never put steam, smoke or splashes across a face, and never ask for text "
+    "or logos. "
 )
 
 
@@ -96,6 +114,7 @@ class _CreativeShot(BaseModel):
     camera_movement: str = Field(min_length=1, max_length=200)
     prompt: str = Field(min_length=1, max_length=20_000)
     negative_prompt: str = Field(default="", max_length=20_000)
+    picture_prompt: str = Field(default="", max_length=20_000)
     continuity_notes: str = Field(default="", max_length=2000)
     acceptance_criteria: list[str] = Field(min_length=1, max_length=10)
 
@@ -173,7 +192,7 @@ def create_qwen_shot_plan(
                     "Do not change timing, duration, or frame ranges. Do not mention "
                     "pixel resolution, frame rate or frame counts in prompts or "
                     "acceptance criteria. "
-                    + (_VIDEO_PROMPT_GUIDE if is_video else "")
+                    + (_VIDEO_PROMPT_GUIDE + _PICTURE_PROMPT_GUIDE if is_video else "")
                 ),
             },
             {
@@ -208,6 +227,7 @@ def create_qwen_shot_plan(
                                     "camera_movement": "string",
                                     "prompt": "string",
                                     "negative_prompt": "string",
+                                    **({"picture_prompt": "string"} if is_video else {}),
                                     "continuity_notes": "string",
                                     "acceptance_criteria": ["string"],
                                 }
@@ -229,25 +249,14 @@ def create_qwen_shot_plan(
         headers=headers,
         method="POST",
     )
-    try:
-        with urllib.request.urlopen(request, timeout=timeout_seconds) as response:
-            response_body = response.read(_MAX_RESPONSE_BYTES + 1)
-    except urllib.error.HTTPError as exc:
-        raise RuntimeError(f"Qwen endpoint returned HTTP {exc.code}: {exc.reason}") from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"Could not reach the configured Qwen endpoint: {exc.reason}") from exc
-    except TimeoutError as exc:
-        raise RuntimeError("The configured Qwen endpoint timed out.") from exc
-
-    if len(response_body) > _MAX_RESPONSE_BYTES:
-        raise ValueError("Qwen response exceeded the 1 MB safety limit.")
-    try:
-        api_response = json.loads(response_body)
-        content = api_response["choices"][0]["message"]["content"]
-    except (json.JSONDecodeError, KeyError, IndexError, TypeError) as exc:
-        raise ValueError("Qwen endpoint returned an invalid chat-completions response.") from exc
-    if not isinstance(content, str):
-        raise TypeError("Qwen response content must be a JSON string.")
+    content = _request_content(request, timeout_seconds)
+    if not content.strip():
+        logger.warning("The planning model returned an empty reply; asking once more.")
+        content = _request_content(request, timeout_seconds)
+    if not content.strip():
+        raise ValueError(
+            "The planning model returned an empty reply twice. Try again, or shorten the brief."
+        )
     try:
         creative = _CreativePlan.model_validate_json(content)
     except ValueError as exc:
@@ -272,6 +281,7 @@ def create_qwen_shot_plan(
                 "camera_movement": generated_shots[shot.shot_id].camera_movement,
                 "prompt": _clean_prompt(generated_shots[shot.shot_id].prompt),
                 "negative_prompt": generated_shots[shot.shot_id].negative_prompt,
+                "picture_prompt": _clean_prompt(generated_shots[shot.shot_id].picture_prompt),
                 "continuity_notes": generated_shots[shot.shot_id].continuity_notes,
                 "acceptance_criteria": generated_shots[shot.shot_id].acceptance_criteria,
                 "model_rationale": (
@@ -330,6 +340,30 @@ def create_qwen_shot_plan(
             "assumptions_and_unknowns": updated_assumptions,
         }
     )
+
+
+def _request_content(request: urllib.request.Request, timeout_seconds: float) -> str:
+    """Send one chat-completions request and return the text of the reply."""
+    try:
+        with urllib.request.urlopen(request, timeout=timeout_seconds) as response:
+            response_body = response.read(_MAX_RESPONSE_BYTES + 1)
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"Qwen endpoint returned HTTP {exc.code}: {exc.reason}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Could not reach the configured Qwen endpoint: {exc.reason}") from exc
+    except TimeoutError as exc:
+        raise RuntimeError("The configured Qwen endpoint timed out.") from exc
+
+    if len(response_body) > _MAX_RESPONSE_BYTES:
+        raise ValueError("Qwen response exceeded the 1 MB safety limit.")
+    try:
+        api_response = json.loads(response_body)
+        content = api_response["choices"][0]["message"]["content"]
+    except (json.JSONDecodeError, KeyError, IndexError, TypeError) as exc:
+        raise ValueError("Qwen endpoint returned an invalid chat-completions response.") from exc
+    if not isinstance(content, str):
+        raise TypeError("Qwen response content must be a JSON string.")
+    return content
 
 
 def _validate_local_base_url(value: str) -> str:

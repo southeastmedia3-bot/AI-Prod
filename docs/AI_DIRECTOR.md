@@ -170,6 +170,47 @@ If a shot fails, shots waiting for it fail too and need **Retry selected** after
 Neither option has been judged on real renders yet. Long chains of continued shots
 may drift in colour or sharpness.
 
+### Drawing a new start picture
+
+Choose **A new picture drawn first** to have the studio draw the shot's first frame
+and then animate it. Type what the picture should show in the field below the shot,
+or leave it empty to use the shot prompt. A picture prompt works best when it
+describes one still moment (subject, setting, light, lens), while the shot prompt
+describes what moves.
+
+The picture is drawn by the configured ComfyUI image workflow, or else by
+`config/z_image_turbo_keyframe_api.json` (the file beside the video workflow that
+declares `makes_start_pictures`). It needs these files from
+`Comfy-Org/Z-Image-Turbo` (Apache 2.0):
+
+- `models/z-image/diffusion_models/z_image_turbo_bf16.safetensors`
+- `models/z-image/text_encoders/qwen_3_4b.safetensors`
+- `models/z-image/vae/ae.safetensors`
+
+On an RTX 3090, pictures took about 18 seconds each once the model was loaded, and
+each 4-second 14B clip took 13 to 15 minutes (peak 23.4 GB of GPU memory, 81 C).
+Starting ComfyUI with `--disable-dynamic-vram` did not shorten a clip.
+
+When Qwen plans a video, it also writes a picture prompt for each shot, and those
+shots are set to draw a new picture (later parts of one action continue from the
+part before). Change the choice per shot before approval.
+
+A video workflow that adds in-between frames itself declares
+`output_frame_multiplier` (2 to 4). The 14B workflow does: it renders at 960x544,
+adds frames with RIFE (`models/finishing/frame_interpolation/rife_v4.26.safetensors`
+from `Comfy-Org/frame_interpolation`) and enlarges to 1920x1080. On an RTX 3090 a
+4-second shot at that size took 215 s (peak 22.1 GB, 79 C, 266 W), against 13 to 15
+minutes at 1280x704, and looked only slightly softer. In a full two-shot run, with
+pictures drawn first, the clips took about 6 to 6.5 minutes each (peak 24.2 GB,
+81 C), and Qwen planning took 279 s. For the larger size, change
+the width and height of node 55.
+
+Do not add RealESRGAN x4 upscaling to this workflow on that card: it took about six
+minutes per clip, and the GPU stopped responding during the second such run.
+
+All pictures of a plan are queued before its clips. Regenerating such a shot draws a
+new picture; to keep one you like, choose **A photo** and select that file.
+
 ## When ComfyUI is unavailable
 
 A task that finds ComfyUI offline waits and resumes by itself when the API answers
@@ -227,12 +268,13 @@ At full quality, shots that start from a picture use
 declares `start_picture_for`. It needs the two 14B diffusion models in
 `models/wan2.2/diffusion_models`, the two LoRAs in `models/wan2.2/loras` and
 `wan_2.1_vae.safetensors` in `models/wan2.2/vae`; remove that line to return to 5B.
-It renders at 16 fps and `interpolate_frames` synthesizes the in-between frames.
+It renders at 960x544 and 16 fps, adds the in-between frames itself and saves
+1920x1080 (see "Drawing a new start picture" for its files and timings).
 It runs at CFG 1, so negative prompts have no effect. Wording about moving lights
 produced glowing outlines in testing; ask for steady lighting. Text-only shots and
 drafts stay on 5B.
-On an RTX 3090, three consecutive 2-second 14B shots took 847 s and peaked at
-24.1 GB of the 24 GB GPU memory and 83 C, heavier than 5B.
+At the earlier 1280x704 size on an RTX 3090, three consecutive 2-second 14B shots
+took 847 s and peaked at 24.1 GB of the 24 GB GPU memory and 83 C.
 
 For quick drafts, `config/wan2.2_ti2v_video_fast_preview_api.json` keeps the
 planned clip frame counts and frame rate but renders at 960x544 with 16 sampling

@@ -111,8 +111,8 @@
           "39",
           0
         ],
-        "width": 1280,
-        "height": 704,
+        "width": 960,
+        "height": 544,
         "length": 81,
         "batch_size": 1,
         "start_image": [
@@ -198,10 +198,10 @@
       "class_type": "CreateVideo",
       "inputs": {
         "images": [
-          "8",
+          "82",
           0
         ],
-        "fps": 16
+        "fps": 48
       }
     },
     "58": {
@@ -214,6 +214,39 @@
         "filename_prefix": "wan22_i2v_14b/shot",
         "format": "mp4",
         "format.codec": "h264"
+      }
+    },
+    "80": {
+      "class_type": "FrameInterpolationModelLoader",
+      "inputs": {
+        "model_name": "rife_v4.26.safetensors"
+      }
+    },
+    "81": {
+      "class_type": "FrameInterpolate",
+      "inputs": {
+        "interp_model": [
+          "80",
+          0
+        ],
+        "images": [
+          "8",
+          0
+        ],
+        "multiplier": 3
+      }
+    },
+    "82": {
+      "class_type": "ImageScale",
+      "inputs": {
+        "image": [
+          "81",
+          0
+        ],
+        "upscale_method": "lanczos",
+        "width": 1920,
+        "height": 1080,
+        "crop": "center"
       }
     }
   },
@@ -243,7 +276,6 @@
   "generation_frame_rate": 16,
   "frame_count_step": 4,
   "negative_mode": "append",
-  "interpolate_frames": true,
   "start_picture_for": "wan22-ti2v-5b",
   "video_inputs": {
     "frame_count": {
@@ -254,5 +286,6 @@
       "node_id": "57",
       "input": "fps"
     }
-  }
+  },
+  "output_frame_multiplier": 3
 }

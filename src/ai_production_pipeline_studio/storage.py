@@ -208,7 +208,16 @@ class TaskStore:
         self,
         plan: ProductionPlan,
         tasks: list[ProductionTask],
+        pictures: list[ProductionTask] | None = None,
     ) -> None:
+        pictures = pictures or []
+        if any(
+            picture.kind is not TaskKind.COMFYUI_GENERATION
+            or picture.status is not TaskStatus.PENDING
+            or all(task.start_from_task_id != picture.task_id for task in tasks)
+            for picture in pictures
+        ):
+            raise ValueError("Each start picture must be a new task that a shot starts from.")
         if plan.status is not DirectorPlanStatus.QUEUED:
             raise ValueError("A queued director plan must have queued status.")
         if len(tasks) != len(plan.shots) or not tasks:
@@ -266,7 +275,7 @@ class TaskStore:
                 raise ValueError(
                     "This director plan already has shot tasks. Retry those tasks instead."
                 )
-            for task in tasks:
+            for task in [*pictures, *tasks]:
                 connection.execute(
                     """
                     INSERT INTO tasks (task_id, title, status, created_at, task_json)
@@ -307,8 +316,15 @@ class TaskStore:
         plan_id: str,
         shot_id: str,
         task: ProductionTask,
+        picture: ProductionTask | None = None,
     ) -> ProductionPlan:
         """Replace one finished shot's task, keeping earlier takes and final videos."""
+        if picture is not None and (
+            picture.kind is not TaskKind.COMFYUI_GENERATION
+            or picture.status is not TaskStatus.PENDING
+            or task.start_from_task_id != picture.task_id
+        ):
+            raise ValueError("The start picture must be a new task that the take starts from.")
         finished = {TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED}
         if task.status is not TaskStatus.PENDING:
             raise ValueError("A regenerated shot task must start in pending state.")
@@ -382,6 +398,27 @@ class TaskStore:
                     **_final_video_reset(plan),
                 }
             )
+            if picture is not None:
+                connection.execute(
+                    """
+                    INSERT INTO tasks (task_id, title, status, created_at, task_json)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        picture.task_id,
+                        picture.title,
+                        picture.status.value,
+                        picture.created_at.isoformat(),
+                        picture.model_dump_json(),
+                    ),
+                )
+                connection.execute(
+                    """
+                    INSERT INTO task_events (task_id, created_at, event_type, message)
+                    VALUES (?, ?, 'created', ?)
+                    """,
+                    (picture.task_id, now, f"Drawing the start picture of {shot_id}."),
+                )
             connection.execute(
                 """
                 INSERT INTO tasks (task_id, title, status, created_at, task_json)
@@ -458,6 +495,8 @@ class TaskStore:
                     raise ValueError("Wait for final-video assembly to finish, or cancel it.")
 
             prompt = take.positive_prompt or shot.prompt
+            source = stored_task(take.start_from_task_id) if take.start_from_task_id else None
+            drawn = source is not None and source.kind is TaskKind.COMFYUI_GENERATION
             others = [item for item in shot.previous_task_ids if item != task_id]
             new_shot = shot.model_copy(
                 update={
@@ -469,7 +508,9 @@ class TaskStore:
                     "render_profile": take.render_profile,
                     "quality_warnings": list(take.quality_warnings),
                     "start_image": (
-                        "previous"
+                        "generated"
+                        if drawn
+                        else "previous"
                         if take.start_from_task_id
                         else "photo"
                         if take.start_image_path
@@ -479,6 +520,9 @@ class TaskStore:
                         str(take.start_image_path)
                         if take.start_image_path
                         else shot.start_image_path
+                    ),
+                    "picture_prompt": (
+                        source.positive_prompt or "" if drawn else shot.picture_prompt
                     ),
                     "prompt": prompt,
                     "negative_prompt": take.negative_prompt or "",
@@ -584,6 +628,7 @@ class TaskStore:
         shot_id: str,
         start_image: str,
         start_image_path: str | None,
+        picture_prompt: str | None = None,
     ) -> ProductionPlan:
         """Choose what a shot's next take begins with. Existing takes are not changed."""
         now = datetime.now(timezone.utc).isoformat()
@@ -599,7 +644,11 @@ class TaskStore:
                 raise KeyError(f"Unknown director shot: {shot_id}")
             shots = [
                 shot.model_copy(
-                    update={"start_image": start_image, "start_image_path": start_image_path}
+                    update={
+                        "start_image": start_image,
+                        "start_image_path": start_image_path,
+                        **({} if picture_prompt is None else {"picture_prompt": picture_prompt}),
+                    }
                 )
                 if shot.shot_id == shot_id
                 else shot
