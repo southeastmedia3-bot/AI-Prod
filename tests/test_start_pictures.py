@@ -64,8 +64,10 @@ def shown(app, monkeypatch):
 
 def test_each_text_workflow_pairs_with_a_start_picture_workflow(tmp_path) -> None:
     assert start_image_workflow(DRAFT) == GUIDED_DRAFT
-    # Full-quality picture shots use the 14B workflow, which declares itself for them.
-    assert start_image_workflow(FULL) == CONFIG / "wan2.2_i2v_14b_4step_api.json"
+    # Standard and full picture shots use the 14B workflow of the same level.
+    assert start_image_workflow(FULL) == CONFIG / "wan2.2_i2v_14b_4step_720p_api.json"
+    standard = CONFIG / "wan2.2_ti2v_video_standard_api.json"
+    assert start_image_workflow(standard) == CONFIG / "wan2.2_i2v_14b_4step_api.json"
     assert start_image_workflow(GUIDED_FULL) == GUIDED_FULL
     spec = load_workflow_spec(GUIDED_DRAFT)
     assert (spec.image_input.node_id, spec.image_input.input_name) == ("59", "image")
@@ -141,6 +143,7 @@ def _panel(tmp_path):
     panel.brief.setPlainText("Hero shot (0-2s).\nMacro hinge (2-4s).\nLogo moment (4-6s).")
     panel.duration.setValue(6)
     panel.create_plan()
+    panel.render_quality.setCurrentIndex(panel.render_quality.findData(str(DRAFT)))
     return panel, store
 
 
@@ -457,3 +460,44 @@ def test_planned_shots_start_from_drawn_pictures_and_parts_of_one_action_continu
 
     assert starts == ["generated", "previous", "generated"]
     assert [s.start_image for s in panel._with_drawn_starts(plan).shots] == ["none"] * 3
+
+
+def test_pictures_can_be_drawn_and_chosen_before_rendering(shown, tmp_path, monkeypatch) -> None:
+    panel, store = _panel(tmp_path)
+    _starts_from(panel, 0, "generated")
+    _starts_from(panel, 2, "generated")
+    _select(panel, 0)
+    assert not panel.review_picture_button.isEnabled()
+
+    panel.draw_pictures_button.click()
+
+    plan = store.get_director_plan(panel.current_plan_id)
+    first, third = (store.get_task(plan.shots[n].picture_task_id) for n in (0, 2))
+    assert first.kind is TaskKind.COMFYUI_GENERATION
+    assert first.seed == third.seed  # One look for the whole plan.
+    assert plan.shots[1].picture_task_id is None
+    assert not any(shot.task_id for shot in plan.shots)  # No video was queued.
+    assert "(drawing)" in panel.shot_table.item(0, 4).text()
+
+    picture = _photo(tmp_path)
+    _complete(store, first.task_id, picture)
+    panel.refresh_plan_picker(select_plan_id=plan.plan_id)
+    _select(panel, 0)
+    assert "ready to review" in panel.shot_table.item(0, 4).text()
+
+    monkeypatch.setattr(panel, "_ask_picture_verdict", lambda _p: "again")
+    panel.review_picture_button.click()
+    redrawn = store.get_task(
+        store.get_director_plan(plan.plan_id).shots[0].picture_task_id
+    )
+    assert redrawn.task_id != first.task_id and redrawn.seed is None
+
+    _complete(store, redrawn.task_id, picture)
+    panel.refresh_plan_picker(select_plan_id=plan.plan_id)
+    _select(panel, 0)
+    monkeypatch.setattr(panel, "_ask_picture_verdict", lambda _p: "use")
+    panel.review_picture_button.click()
+
+    chosen = store.get_director_plan(plan.plan_id).shots[0]
+    assert (chosen.start_image, chosen.start_image_path) == ("photo", str(picture.resolve()))
+    assert shown["warnings"] == []

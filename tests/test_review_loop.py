@@ -38,6 +38,7 @@ from ai_production_pipeline_studio.tasks import ProductionTask, TaskKind, TaskSt
 CONFIG = Path(__file__).resolve().parents[1] / "config"
 DRAFT = CONFIG / "wan2.2_ti2v_video_fast_preview_api.json"
 FULL = CONFIG / "wan2.2_ti2v_video_api.json"
+STANDARD = CONFIG / "wan2.2_ti2v_video_standard_api.json"
 needs_ffmpeg = pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="FFmpeg is required")
 
 
@@ -64,6 +65,7 @@ def _panel(tmp_path, brief="Hero shot (0-2s).\nMacro hinge (2-4s).", seconds=4):
     panel.brief.setPlainText(brief)
     panel.duration.setValue(seconds)
     panel.create_plan()
+    _choose_quality(panel, DRAFT)  # Standard is preselected; these tests start on Draft.
     return panel, store
 
 
@@ -164,6 +166,7 @@ def test_workflow_choices_pair_draft_and_full_versions(tmp_path) -> None:
     assert [(choice.quality, choice.path) for choice in choices] == [
         ("draft", DRAFT),
         ("full", FULL),
+        ("standard", STANDARD),
     ]
     assert choices[1].label == "Full (1280x704, 20 steps)"
     custom = tmp_path / "custom.json"
@@ -176,7 +179,12 @@ def test_workflow_choices_pair_draft_and_full_versions(tmp_path) -> None:
 
 def test_quality_choice_is_pinned_to_the_queued_tasks(answers, tmp_path) -> None:
     panel, store = _panel(tmp_path)
-    assert panel.render_quality.currentData() == str(DRAFT)  # Configured stays default.
+    fresh = DirectorPanel(
+        store, panel.settings_provider, lambda: None, action_registry=ActionRegistry()
+    )
+    fresh.refresh_plan_picker(select_plan_id=panel.current_plan_id)
+    # The level below the highest is preselected, never the highest itself.
+    assert fresh.render_quality.currentData() == str(STANDARD)
     _choose_quality(panel, FULL)
     panel.refresh_current_plan()  # The periodic refresh keeps the choice.
     assert panel.render_quality.currentData() == str(FULL)

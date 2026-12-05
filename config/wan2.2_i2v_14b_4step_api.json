@@ -267,7 +267,7 @@
   },
   "profile": {
     "family": "wan22-i2v-14b-image",
-    "quality": "full"
+    "quality": "standard"
   },
   "seed_input": {
     "node_id": "3",

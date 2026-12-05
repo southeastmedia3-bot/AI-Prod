@@ -1,4 +1,5 @@
 import json
+import urllib.error
 
 import pytest
 
@@ -253,3 +254,43 @@ def test_an_empty_qwen_reply_is_asked_for_once_more(monkeypatch, empty_replies) 
         with pytest.raises(ValueError, match="empty reply twice"):
             create_qwen_shot_plan(plan, **arguments)
     assert len(asked) == 2
+
+
+def test_every_picture_prompt_carries_the_shared_setting(monkeypatch) -> None:
+    plan = build_production_plan(brief="A film about a clay vase.", duration_seconds=4)
+    reply = {**_response_for(plan), "shared_setting": "An oak bench, window on the left."}
+    content = json.dumps({"choices": [{"message": {"content": json.dumps(reply)}}]}).encode()
+    monkeypatch.setattr(
+        "ai_production_pipeline_studio.qwen.urllib.request.urlopen",
+        lambda _r, timeout: _FakeResponse(content),
+    )
+
+    updated = create_qwen_shot_plan(
+        plan, base_url="http://127.0.0.1:1234/v1", model="q", timeout_seconds=5
+    )
+
+    assert updated.shots[0].picture_prompt == "Still 1. An oak bench, window on the left."
+
+
+def test_planning_skips_long_reasoning_unless_asked_and_copes_with_refusal(monkeypatch) -> None:
+    plan = build_production_plan(brief="A film about a clay vase.", duration_seconds=4)
+    content = json.dumps(
+        {"choices": [{"message": {"content": json.dumps(_response_for(plan))}}]}
+    ).encode()
+    sent = []
+
+    def fake_urlopen(request, timeout):
+        sent.append(json.loads(request.data))
+        if "reasoning_effort" in sent[-1] and len(sent) == 1:
+            raise urllib.error.HTTPError(request.full_url, 400, "unknown field", {}, None)
+        return _FakeResponse(content)
+
+    monkeypatch.setattr("ai_production_pipeline_studio.qwen.urllib.request.urlopen", fake_urlopen)
+    arguments = {"base_url": "http://127.0.0.1:1234/v1", "model": "q", "timeout_seconds": 5}
+
+    create_qwen_shot_plan(plan, **arguments)
+    create_qwen_shot_plan(plan, reasoning=True, **arguments)
+
+    assert [item.get("reasoning_effort") for item in sent] == ["none", None, None]
+    shot = sent[0]["response_format"]["json_schema"]["schema"]["$defs"]["_CreativeShot"]
+    assert "picture_prompt" in shot["required"]

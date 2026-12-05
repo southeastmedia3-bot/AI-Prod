@@ -622,6 +622,62 @@ class TaskStore:
             )
         return updated
 
+    def set_director_shot_picture(
+        self,
+        plan_id: str,
+        shot_id: str,
+        task: ProductionTask,
+    ) -> ProductionPlan:
+        """Queue a start picture to be looked at before the shot's clip is rendered."""
+        if task.kind is not TaskKind.COMFYUI_GENERATION or task.status is not TaskStatus.PENDING:
+            raise ValueError("A start picture needs a new image task.")
+        now = datetime.now(timezone.utc).isoformat()
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT plan_json FROM director_plans WHERE plan_id = ?", (plan_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Unknown director plan: {plan_id}")
+            plan = ProductionPlan.model_validate_json(row["plan_json"])
+            if all(shot.shot_id != shot_id for shot in plan.shots):
+                raise KeyError(f"Unknown director shot: {shot_id}")
+            updated = plan.model_copy(
+                update={
+                    "shots": [
+                        shot.model_copy(update={"picture_task_id": task.task_id})
+                        if shot.shot_id == shot_id
+                        else shot
+                        for shot in plan.shots
+                    ]
+                }
+            )
+            connection.execute(
+                """
+                INSERT INTO tasks (task_id, title, status, created_at, task_json)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    task.task_id,
+                    task.title,
+                    task.status.value,
+                    task.created_at.isoformat(),
+                    task.model_dump_json(),
+                ),
+            )
+            connection.execute(
+                """
+                INSERT INTO task_events (task_id, created_at, event_type, message)
+                VALUES (?, ?, 'created', ?)
+                """,
+                (task.task_id, now, f"Drawing a start picture of {shot_id} for review."),
+            )
+            connection.execute(
+                "UPDATE director_plans SET updated_at = ?, plan_json = ? WHERE plan_id = ?",
+                (now, updated.model_dump_json(), plan_id),
+            )
+        return updated
+
     def set_director_shot_start(
         self,
         plan_id: str,

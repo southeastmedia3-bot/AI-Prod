@@ -19,7 +19,7 @@ WorkflowOutput = Literal["image", "video"]
 class WorkflowChoice:
     path: Path
     label: str
-    quality: str | None  # "draft", "full", or None for a workflow without a profile.
+    quality: str | None  # "draft", "standard", "full", or None without a profile.
 
 
 def workflow_choices(

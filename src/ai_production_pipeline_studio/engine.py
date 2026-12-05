@@ -14,6 +14,7 @@ from PySide6.QtGui import QImageReader
 
 from ai_production_pipeline_studio.config import AppSettings
 from ai_production_pipeline_studio.director import DirectorPlanStatus, ValidationCheck
+from ai_production_pipeline_studio.gpu import GpuWatch, wait_until_cool
 from ai_production_pipeline_studio.integrations.blender import (
     BlenderTaskCancelled,
     BlenderTaskResult,
@@ -85,6 +86,8 @@ class TaskEngine:
         self._waiting: set[str] = set()
         self._service_check_interval = service_check_interval_seconds
         self._next_service_check = 0.0
+        # The workflow ComfyUI last ran, so that its models can be freed before another.
+        self._last_workflow: Path | None = None
         self._thread = threading.Thread(
             target=self._run,
             name="production-task-worker",
@@ -745,6 +748,19 @@ class TaskEngine:
             suffix = ".png"
         return client.upload_image(picture, f"studio_start_{task.task_id}{suffix}")
 
+    def _cool_gpu(self, task: ProductionTask, cancellation: threading.Event) -> None:
+        """Hold the next render back while the graphics card is still hot."""
+
+        def report(temperature: int) -> None:
+            self._update(task.task_id, f"Letting the GPU cool ({temperature} C)", 10)
+
+        wait_until_cool(
+            self.settings.gpu_resume_temperature_c,
+            timeout_seconds=self.settings.gpu_cooldown_timeout_seconds,
+            cancel_event=cancellation,
+            on_wait=report,
+        )
+
     def _execute_comfyui(self, task: ProductionTask, cancellation: threading.Event) -> None:
         self._update(task.task_id, "Checking ComfyUI API and loading workflow", 2)
         client = ComfyUIClient(
@@ -875,6 +891,13 @@ class TaskEngine:
                 model=self.settings.qwen_model,
                 api_key=self.settings.qwen_api_key,
             )
+        if self._last_workflow not in {None, workflow_path}:
+            client.unload_models()
+        self._last_workflow = workflow_path
+        self._cool_gpu(task, cancellation)
+        if cancellation.is_set():
+            return
+        task_seed = task.seed if task.seed is not None else stable_task_seed(task.task_id)
         prompt_id = client.submit_workflow(
             workflow_spec.workflow,
             image_name=image_name,
@@ -888,11 +911,7 @@ class TaskEngine:
             positive_binding=workflow_spec.positive_prompt,
             # Without a task negative prompt, the workflow keeps its own default.
             negative_binding=negative_binding if negative is not None else None,
-            seed=(
-                stable_task_seed(task.task_id)
-                if workflow_spec.seed_input is not None
-                else None
-            ),
+            seed=task_seed if workflow_spec.seed_input is not None else None,
             seed_binding=workflow_spec.seed_input,
             frame_count=(
                 generation_frame_count
@@ -924,17 +943,13 @@ class TaskEngine:
                     "remote_job_status": ComfyJobState.QUEUED.value,
                     "current_step": f"ComfyUI job queued: {prompt_id}",
                     "progress": 15,
-                    "seed": (
-                        stable_task_seed(task.task_id)
-                        if workflow_spec.seed_input is not None
-                        else None
-                    ),
+                    "seed": task_seed if workflow_spec.seed_input is not None else None,
                 }
             ),
             event=(
                 f"ComfyUI prompt accepted: {prompt_id}"
                 + (
-                    f" with seed {stable_task_seed(task.task_id)}"
+                    f" with seed {task_seed}"
                     if workflow_spec.seed_input is not None
                     else ""
                 )
@@ -960,13 +975,26 @@ class TaskEngine:
             )
             self._notify()
 
-        history = client.monitor_workflow(
-            prompt_id,
-            timeout_seconds=self.settings.comfyui_execution_timeout_seconds,
-            poll_interval_seconds=self.settings.comfyui_poll_interval_seconds,
-            cancel_event=cancellation,
-            on_update=update_remote,
-        )
+        with GpuWatch(self.settings.gpu_stop_temperature_c, cancellation) as watch:
+            try:
+                history = client.monitor_workflow(
+                    prompt_id,
+                    timeout_seconds=self.settings.comfyui_execution_timeout_seconds,
+                    poll_interval_seconds=self.settings.comfyui_poll_interval_seconds,
+                    cancel_event=cancellation,
+                    on_update=update_remote,
+                )
+            except ComfyUIConnectionError as exc:
+                if watch.reason is None:
+                    raise
+                raise RuntimeError(f"{watch.reason} {exc}") from exc
+        if watch.slowed_share >= 0.25:
+            self._append_log(
+                self.store.get_task(task.task_id) or task,
+                f"The graphics card slowed itself because of heat during "
+                f"{watch.slowed_share:.0%} of this job, so it took longer. Better cooling, "
+                "especially of the video memory, would shorten it.",
+            )
         metadata = client.output_metadata(history)
         asset_directory = self._asset_directory(task, prompt_id)
         outputs = client.retrieve_outputs(metadata, asset_directory)

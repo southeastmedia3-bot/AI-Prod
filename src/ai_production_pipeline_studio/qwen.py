@@ -48,15 +48,17 @@ _VIDEO_PROMPT_GUIDE = (
 )
 
 _PICTURE_PROMPT_GUIDE = (
+    "shared_setting is written once for the whole film, in 30 to 60 words: the place, "
+    "the surface, each background object and where it stands, the colours, and the "
+    "lighting with the side it comes from. It is added to every picture_prompt "
+    "automatically. Leave it empty only if the shots happen in different places. "
     "Each picture_prompt describes the still first frame of its shot as a photograph, in "
-    "50 to 90 words: the subject with its shape, materials and colours; its pose and "
-    "place in the frame; the setting; the lighting with the side it comes from; the lens "
-    "and depth of field. Describe one frozen moment, with no motion or camera movement. "
-    "Choose one subject description, one setting description and one lighting "
-    "description for the whole film and repeat them word for word wherever they appear, "
-    "including which side the window or key light is on and every visible detail such as "
-    "a handle. Never put steam, smoke or splashes across a face, and never ask for text "
-    "or logos. "
+    "40 to 70 words: the subject with its exact shape, proportions, materials, colours "
+    "and every visible detail such as a handle; its pose and place in the frame; the "
+    "framing, lens and depth of field. Do not repeat the shared_setting in it. Repeat a "
+    "recurring subject description word for word. Describe one frozen moment, with no "
+    "motion or camera movement. Never put steam, smoke or splashes across a face, and "
+    "never ask for text or logos. "
 )
 
 
@@ -69,6 +71,29 @@ def _clean_prompt(text: str) -> str:
     cleaned = re.sub(r"\.(?:\s*[,;.])+", ".", cleaned)
     cleaned = re.sub(r"\s+([,;.])", r"\1", cleaned)
     return re.sub(r"\s{2,}", " ", cleaned).strip(" ,;") or text
+
+
+def _picture_with_setting(picture: str, setting: str) -> str:
+    """Give every picture of a film the same words for its place and light."""
+    picture, setting = _clean_prompt(picture).strip(), _clean_prompt(setting).strip()
+    if not picture or not setting or setting in picture:
+        return picture
+    return f"{picture.rstrip('. ')}. {setting}"
+
+
+def _reply_schema(is_video: bool) -> dict[str, object]:
+    """The structure the planner must answer in.
+
+    A video plan has to include the picture words: a model that does not reason leaves
+    optional fields out.
+    """
+    schema = _CreativePlan.model_json_schema()
+    if is_video:
+        shot = schema["$defs"]["_CreativeShot"]
+        shot["required"] = [*shot["required"], "picture_prompt"]
+        shot["properties"]["picture_prompt"]["minLength"] = 80
+        schema["required"] = [*schema["required"], "shared_setting"]
+    return schema
 
 
 def release_qwen_model(*, base_url: str, model: str, api_key: str = "") -> bool:
@@ -125,6 +150,7 @@ class _CreativePlan(BaseModel):
     style_bible: str = Field(min_length=1, max_length=4000)
     character_bible: str = Field(min_length=1, max_length=4000)
     product_location_bible: str = Field(min_length=1, max_length=4000)
+    shared_setting: str = Field(default="", max_length=2000)
     scenes: list[_CreativeScene] = Field(min_length=1, max_length=_MAX_QWEN_SHOTS)
     shots: list[_CreativeShot] = Field(min_length=1, max_length=_MAX_QWEN_SHOTS)
 
@@ -137,6 +163,7 @@ def create_qwen_shot_plan(
     timeout_seconds: float,
     api_key: str = "",
     output_type: str = "video",
+    reasoning: bool = False,
 ) -> ProductionPlan:
     """Enrich a validated plan using an OpenAI-compatible local Qwen endpoint."""
     base_url = _validate_local_base_url(base_url)
@@ -172,7 +199,7 @@ def create_qwen_shot_plan(
             "type": "json_schema",
             "json_schema": {
                 "name": "production_shot_plan",
-                "schema": _CreativePlan.model_json_schema(),
+                "schema": _reply_schema(is_video),
             },
         },
         "messages": [
@@ -210,6 +237,7 @@ def create_qwen_shot_plan(
                             "style_bible": "string",
                             "character_bible": "string",
                             "product_location_bible": "string",
+                            **({"shared_setting": "string"} if is_video else {}),
                             "scenes": [
                                 {
                                     "scene_id": "existing scene id",
@@ -243,16 +271,30 @@ def create_qwen_shot_plan(
     headers = {"Content-Type": "application/json"}
     if api_key.strip():
         headers["Authorization"] = f"Bearer {api_key.strip()}"
-    request = urllib.request.Request(
-        endpoint,
-        data=json.dumps(request_payload).encode("utf-8"),
-        headers=headers,
-        method="POST",
-    )
-    content = _request_content(request, timeout_seconds)
+    if not reasoning:
+        # Long hidden reasoning took several times as long on the GPU and sometimes
+        # ended in an empty reply.
+        request_payload["reasoning_effort"] = "none"
+
+    def ask() -> str:
+        request = urllib.request.Request(
+            endpoint,
+            data=json.dumps(request_payload).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        try:
+            return _request_content(request, timeout_seconds)
+        except _RejectedRequestError:
+            if request_payload.pop("reasoning_effort", None) is None:
+                raise
+            logger.info("The planning server does not accept reasoning_effort; asking without.")
+            return ask()
+
+    content = ask()
     if not content.strip():
         logger.warning("The planning model returned an empty reply; asking once more.")
-        content = _request_content(request, timeout_seconds)
+        content = ask()
     if not content.strip():
         raise ValueError(
             "The planning model returned an empty reply twice. Try again, or shorten the brief."
@@ -281,7 +323,9 @@ def create_qwen_shot_plan(
                 "camera_movement": generated_shots[shot.shot_id].camera_movement,
                 "prompt": _clean_prompt(generated_shots[shot.shot_id].prompt),
                 "negative_prompt": generated_shots[shot.shot_id].negative_prompt,
-                "picture_prompt": _clean_prompt(generated_shots[shot.shot_id].picture_prompt),
+                "picture_prompt": _picture_with_setting(
+                    generated_shots[shot.shot_id].picture_prompt, creative.shared_setting
+                ),
                 "continuity_notes": generated_shots[shot.shot_id].continuity_notes,
                 "acceptance_criteria": generated_shots[shot.shot_id].acceptance_criteria,
                 "model_rationale": (
@@ -342,13 +386,18 @@ def create_qwen_shot_plan(
     )
 
 
+class _RejectedRequestError(RuntimeError):
+    """The planning server refused the request itself."""
+
+
 def _request_content(request: urllib.request.Request, timeout_seconds: float) -> str:
     """Send one chat-completions request and return the text of the reply."""
     try:
         with urllib.request.urlopen(request, timeout=timeout_seconds) as response:
             response_body = response.read(_MAX_RESPONSE_BYTES + 1)
     except urllib.error.HTTPError as exc:
-        raise RuntimeError(f"Qwen endpoint returned HTTP {exc.code}: {exc.reason}") from exc
+        kind = _RejectedRequestError if exc.code in {400, 422} else RuntimeError
+        raise kind(f"Qwen endpoint returned HTTP {exc.code}: {exc.reason}") from exc
     except urllib.error.URLError as exc:
         raise RuntimeError(f"Could not reach the configured Qwen endpoint: {exc.reason}") from exc
     except TimeoutError as exc:

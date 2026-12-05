@@ -8,10 +8,12 @@ from pathlib import Path
 
 from pydantic import ValidationError
 from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QImageReader
+from PySide6.QtGui import QDesktopServices, QImageReader, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QFileDialog,
     QGridLayout,
     QHBoxLayout,
@@ -53,6 +55,7 @@ from ai_production_pipeline_studio.model_routing import (
     WorkflowChoice,
     WorkflowOutput,
     start_image_workflow,
+    stable_task_seed,
     start_picture_workflow,
     uses_legacy_workflow_route,
     workflow_choices,
@@ -80,8 +83,10 @@ class _QwenPlanWorker(QRunnable):
         timeout_seconds: float,
         api_key: str = "",
         output_type: str = "video",
+        reasoning: bool = False,
     ) -> None:
         super().__init__()
+        self.reasoning = reasoning
         self.output_type = output_type
         self.plan = plan
         self.base_url = base_url
@@ -99,6 +104,7 @@ class _QwenPlanWorker(QRunnable):
                 timeout_seconds=self.timeout_seconds,
                 api_key=self.api_key,
                 output_type=self.output_type,
+                reasoning=self.reasoning,
             )
         except Exception as exc:
             logger.exception("Local Qwen shot planning failed")
@@ -193,7 +199,8 @@ class DirectorPanel(QWidget):
 
         self.render_quality = QComboBox()
         self.render_quality.setToolTip(
-            "Draft renders quickly to check the process; judge picture quality on Full."
+            "Draft checks the process quickly. Standard is for finished work. Full is the "
+            "largest size and keeps the GPU busy much longer."
         )
         brief_form = QGridLayout()
         brief_form.addWidget(QLabel("Production brief"), 0, 0)
@@ -312,6 +319,26 @@ class DirectorPanel(QWidget):
         self.negative_prompt_editor = QLineEdit()
         self.negative_prompt_editor.setPlaceholderText(
             "Extra things to avoid (optional; the video workflows keep their standard list)"
+        )
+        self.draw_pictures_button = QPushButton("Draw start pictures")
+        self._wire_button(
+            self.draw_pictures_button,
+            "director.draw_start_pictures",
+            "Draw start pictures to look at first",
+            self._draw_start_pictures,
+            "tests/test_start_pictures.py::test_pictures_can_be_drawn_and_chosen_before_rendering",
+            "Draws the start pictures of this plan without rendering any video.",
+            preconditions=("A shot is set to start from a new picture.",),
+        )
+        self.review_picture_button = QPushButton("Review picture…")
+        self._wire_button(
+            self.review_picture_button,
+            "director.review_start_picture",
+            "Look at a drawn start picture",
+            self._review_start_picture,
+            "tests/test_start_pictures.py::test_pictures_can_be_drawn_and_chosen_before_rendering",
+            "Uses the drawn picture for the shot, or draws another one.",
+            preconditions=("The selected shot has a drawn picture.",),
         )
         self.regenerate_button = QPushButton("Regenerate selected shot")
         self._wire_button(
@@ -524,6 +551,11 @@ class DirectorPanel(QWidget):
         shot_layout.addWidget(self.negative_prompt_editor)
         shot_layout.addLayout(take_row)
         shot_layout.addWidget(self.picture_prompt)
+        picture_row = QHBoxLayout()
+        picture_row.addWidget(self.draw_pictures_button)
+        picture_row.addWidget(self.review_picture_button)
+        picture_row.addStretch(1)
+        shot_layout.addLayout(picture_row)
         shot_layout.addLayout(soundtrack_row)
         shot_actions = QHBoxLayout()
         shot_actions.addWidget(self.save_prompt_button)
@@ -688,6 +720,112 @@ class DirectorPanel(QWidget):
         self._change_start()
         return self.start_picker.currentText()
 
+    def _drawn_picture(self, shot: ShotPlan) -> Path | None:
+        """The finished picture waiting to be looked at for a shot, if there is one."""
+        task = self.store.get_task(shot.picture_task_id) if shot.picture_task_id else None
+        if task is None or task.status is not TaskStatus.COMPLETED:
+            return None
+        return next(
+            (
+                path
+                for path in task.output_artifacts
+                if path.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"} and path.is_file()
+            ),
+            None,
+        )
+
+    def _is_drawing(self, shot: ShotPlan) -> bool:
+        task = self.store.get_task(shot.picture_task_id) if shot.picture_task_id else None
+        finished = {TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED}
+        return task is not None and task.status not in finished
+
+    def _queue_picture(self, plan: ProductionPlan, shot: ShotPlan, *, again: bool) -> None:
+        base = self._resolve_workflow("video")[0]
+        if base is None:
+            raise ValueError("Configure a ComfyUI video workflow first.")
+        workflow = self._checked_picture_workflow(start_image_workflow(base))
+        prompt = shot.picture_prompt.strip() or shot.prompt
+        task = _picture_task(plan, shot, workflow, prompt)
+        if again:
+            task = task.model_copy(update={"seed": None})
+        self.store.set_director_shot_picture(plan.plan_id, shot.shot_id, task)
+
+    def _draw_start_pictures(self) -> None:
+        plan = (
+            self.store.get_director_plan(self.current_plan_id) if self.current_plan_id else None
+        )
+        if plan is None:
+            return
+        wanted = [
+            shot
+            for shot in sorted(plan.shots, key=lambda item: item.order)
+            if shot.start_image == "generated"
+            and not self._is_drawing(shot)
+            and self._drawn_picture(shot) is None
+        ]
+        if not wanted:
+            QMessageBox.information(
+                self,
+                "Nothing to draw",
+                "Every shot that needs a new picture already has one drawn or being drawn. "
+                "Use 'Review picture' to choose it or draw another.",
+            )
+            return
+        try:
+            for shot in wanted:
+                self._queue_picture(plan, shot, again=False)
+        except (ComfyUIConnectionError, OSError, sqlite3.Error, KeyError, ValueError) as exc:
+            QMessageBox.warning(self, "Cannot draw start pictures", str(exc))
+        self.wake_engine()
+        self._display_plan(plan.plan_id)
+        self._show_start()
+
+    def _ask_picture_verdict(self, picture: Path) -> str | None:
+        """Show a drawn picture; return "use", "again", or None to decide later."""
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Start picture")
+        view = QLabel()
+        view.setPixmap(
+            QPixmap(str(picture)).scaled(
+                960, 540, Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+        )
+        buttons = QDialogButtonBox()
+        use = buttons.addButton("Use this picture", QDialogButtonBox.ButtonRole.AcceptRole)
+        again = buttons.addButton("Draw another", QDialogButtonBox.ButtonRole.ActionRole)
+        buttons.addButton("Decide later", QDialogButtonBox.ButtonRole.RejectRole)
+        verdict: list[str] = []
+        use.clicked.connect(lambda: (verdict.append("use"), dialog.accept()))
+        again.clicked.connect(lambda: (verdict.append("again"), dialog.accept()))
+        buttons.rejected.connect(dialog.reject)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(view)
+        layout.addWidget(buttons)
+        dialog.exec()
+        return verdict[0] if verdict else None
+
+    def _review_start_picture(self) -> None:
+        selected = self._selected_shot()
+        if selected is None:
+            return
+        plan, shot = selected
+        picture = self._drawn_picture(shot)
+        if picture is None:
+            return
+        verdict = self._ask_picture_verdict(picture)
+        if verdict == "use":
+            self._save_start(plan, shot, "photo", str(picture.resolve()))
+        elif verdict == "again":
+            try:
+                self._queue_picture(plan, shot, again=True)
+            except (ComfyUIConnectionError, OSError, sqlite3.Error, KeyError, ValueError) as exc:
+                QMessageBox.warning(self, "Cannot draw another picture", str(exc))
+                return
+            self.wake_engine()
+            self._display_plan(plan.plan_id)
+            self._show_start()
+
     def _record_picture_prompt(self) -> str:
         self._save_picture_prompt()
         return self.picture_prompt.text()
@@ -734,6 +872,11 @@ class DirectorPanel(QWidget):
         if drawn and not self.picture_prompt.hasFocus():
             self.picture_prompt.setText(selected[1].picture_prompt)
             self.picture_prompt.setCursorPosition(0)
+        for button in (self.draw_pictures_button, self.review_picture_button):
+            button.setVisible(drawn)
+        self.draw_pictures_button.setEnabled(drawn and enabled)
+        ready = drawn and self._drawn_picture(selected[1]) is not None
+        self.review_picture_button.setEnabled(ready and enabled)
         self.start_picker.setEnabled(enabled)
         self.photo_button.setEnabled(enabled)
         name = Path(photo).name if photo else ""
@@ -879,7 +1022,13 @@ class DirectorPanel(QWidget):
         self.render_quality.clear()
         for label, path in wanted:
             self.render_quality.addItem(label, path)
-        self.render_quality.setCurrentIndex(max(0, self.render_quality.findData(previous)))
+        index = self.render_quality.findData(previous)
+        if index < 0:
+            # The level below the highest is the everyday choice; the highest loads the
+            # GPU much longer and is used only when picked.
+            standard = next((str(c.path) for c in choices if c.quality == "standard"), None)
+            index = max(0, self.render_quality.findData(standard))
+        self.render_quality.setCurrentIndex(index)
         self.render_quality.blockSignals(False)
         self.render_quality.setEnabled(len(wanted) > 1)
 
@@ -1071,6 +1220,7 @@ class DirectorPanel(QWidget):
             settings.qwen_timeout_seconds,
             settings.qwen_api_key,
             self._selected_output_type(),
+            settings.qwen_reasoning,
         )
         self._qwen_worker = worker
         worker.signals.completed.connect(self._complete_qwen_plan)
@@ -1326,6 +1476,11 @@ class DirectorPanel(QWidget):
                 "previous": " · continues",
                 "generated": " · new picture",
             }[shot.start_image]
+        if shot.start_image == "generated":
+            if self._is_drawing(shot):
+                text += " (drawing)"
+            elif self._drawn_picture(shot) is not None:
+                text += " (ready to review)"
         checks = self._shot_checks(plan, shot)
         if checks:
             text += f" — check: {', '.join(checks)}"
@@ -1477,7 +1632,7 @@ class DirectorPanel(QWidget):
                     drawer = self._checked_picture_workflow(workflow)
                     picture = _picture_task(
                         plan, shot, drawer, shot.picture_prompt.strip() or prompt
-                    )
+                    ).model_copy(update={"seed": None})  # A new take gets a new picture.
                     continues_from = picture.task_id
                     start_note = f"Draws a new start picture first, using {drawer.name}.\n"
                 else:
@@ -2261,6 +2416,7 @@ def _picture_task(
         description=f"Start picture for {shot.shot_id}.\n\n{prompt}"[:20_000],
         kind=TaskKind.COMFYUI_GENERATION,
         positive_prompt=prompt,
+        seed=stable_task_seed(plan.plan_id),
         workflow_file=workflow,
         render_profile=describe_render_settings(load_workflow_spec(workflow))[:200],
     )

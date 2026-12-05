@@ -73,13 +73,21 @@ autonomous film-generation system.
 - Track task status and verified output paths in the saved plan. Double-click
   a shot row to open its first verified output.
 
-## Draft and full quality
+## Draft, standard and full quality
 
 **Render quality** lists the configured workflow and, when it declares a profile,
-its other quality version from the same folder. The configured one stays selected
-until you change it. The choice applies to the next approval or regeneration and
+its other quality versions from the same folder. **Standard** is preselected when
+there is one: it is the level below the highest and the one for finished work.
+**Full** is the largest size (1280x704) and keeps the GPU busy much longer; it is
+used only when picked. The choice applies to the next approval or regeneration and
 is saved on those tasks, so a later retry renders the same way. Draft output is
 for checking the process; it is often blurred, washed out or nearly black.
+
+| Level | Text-only shots (5B) | Picture-started shots |
+|---|---|---|
+| Draft | 960x544, 16 steps | 5B, 960x544, 16 steps |
+| Standard | 960x544, 20 steps | 14B, 960x544, 4 steps |
+| Full | 1280x704, 20 steps | 14B, 1280x704, 4 steps |
 
 A workflow takes part by declaring a shared family name and its quality:
 
@@ -202,14 +210,57 @@ from `Comfy-Org/frame_interpolation`) and enlarges to 1920x1080. On an RTX 3090 
 4-second shot at that size took 215 s (peak 22.1 GB, 79 C, 266 W), against 13 to 15
 minutes at 1280x704, and looked only slightly softer. In a full two-shot run, with
 pictures drawn first, the clips took about 6 to 6.5 minutes each (peak 24.2 GB,
-81 C), and Qwen planning took 279 s. For the larger size, change
-the width and height of node 55.
+81 C), and Qwen planning took 279 s. The larger size is the Full level
+(`config/wan2.2_i2v_14b_4step_720p_api.json`).
 
 Do not add RealESRGAN x4 upscaling to this workflow on that card: it took about six
 minutes per clip, and the GPU stopped responding during the second such run.
 
+To look at the pictures before any video is rendered, choose **Draw start
+pictures** and then **Review picture** on each shot: **Use this picture** makes it
+the shot's starting photo, and **Draw another** draws a new one. Pictures first
+drawn for one plan share a seed. Qwen also writes one shared description of the
+place and light, which is added to every picture prompt.
+
 All pictures of a plan are queued before its clips. Regenerating such a shot draws a
 new picture; to keep one you like, choose **A photo** and select that file.
+
+## Planning speed
+
+The planner is asked not to reason at length (`reasoning_effort: none`; set
+`qwen_reasoning` to true to allow it). On an RTX 3090 with `qwen3.8:27b` a two-shot
+plan then took 54 s, against 124 to 279 s with reasoning, which also returned an
+empty reply in some runs. The reply format requires the picture words, because
+without reasoning the model left them out.
+
+A later full run of the same two-shot brief planned in 37 s, drew both pictures in
+66 s and rendered the two Standard clips in 728 s (about 6 minutes each, peak
+24.3 GB, 82 C, power limit 350 W). A single clip in a fresh ComfyUI takes 215 to
+279 s, so clip times vary for single clips too.
+
+The cause is heat. During a measured clip the card reported a software thermal
+slowdown for the whole of sampling: the core clock fell from 1,330 to about 850 MHz
+and power to about 175 W, with the reported temperature at 70 to 79 C, below the
+card's 83 C target. Nothing spilled into system memory. The likely hot part is the
+video memory, which this card does not report through `nvidia-smi`. The app writes
+a note in a task's log when heat slowed the card during a quarter or more of a job.
+
+## Protecting the graphics card
+
+Before each ComfyUI job the engine waits until the GPU is at 65 C or cooler (for at
+most 10 minutes), and it stops a running job at 84 C or if `nvidia-smi` stops
+answering. The settings `gpu_resume_temperature_c`, `gpu_stop_temperature_c` and
+`gpu_cooldown_timeout_seconds` change this. It also asks ComfyUI to unload its
+models when the next job uses another workflow. Without `nvidia-smi` nothing is
+checked. Cooling is what shortens renders: a stronger fan curve, better case airflow, and a
+check of the video-memory temperature (for example in HWiNFO) and of the card's
+thermal pads. A power limit alone helps little while heat already holds the card
+well below its limit. The app cannot change any of these.
+
+Two other measures were tried on an RTX 3090 and not adopted: starting ComfyUI
+with `--reserve-vram 1.5` made a shot slower (263 s against 215 s) without lowering
+memory or temperature, and a 12,288 instead of 32,768 token context saved only
+0.1 GB of the planner's 16.8 GB.
 
 ## When ComfyUI is unavailable
 
@@ -263,7 +314,7 @@ text-to-video and image-to-video at up to 720p; the official Wan model page
 describes 24-fps generation. The Studio workflow sets the saved clip's frame
 rate from the exact timeline plan.
 
-At full quality, shots that start from a picture use
+At standard quality, shots that start from a picture use
 `config/wan2.2_i2v_14b_4step_api.json` (Wan2.2 I2V 14B with 4-step LoRAs), which
 declares `start_picture_for`. It needs the two 14B diffusion models in
 `models/wan2.2/diffusion_models`, the two LoRAs in `models/wan2.2/loras` and

@@ -95,6 +95,8 @@ class ShotPlan(BaseModel):
     start_image_path: str | None = Field(default=None, max_length=2000)
     # What a newly drawn start picture should show; the shot prompt is used if empty.
     picture_prompt: str = Field(default="", max_length=20_000)
+    # A start picture drawn ahead of approval, waiting to be looked at.
+    picture_task_id: str | None = None
 
     @model_validator(mode="after")
     def frame_range_matches_duration(self) -> ShotPlan:

@@ -45,10 +45,17 @@ class AppSettings(BaseModel):
     comfyui_negative_prompt_input: str | None = None
     comfyui_execution_timeout_seconds: float = Field(default=1800.0, gt=0, le=86400)
     comfyui_poll_interval_seconds: float = Field(default=1.0, gt=0, le=30)
+    # A render starts only once the GPU has cooled to the first temperature and is
+    # stopped at the second. The cooling wait ends after the timeout.
+    gpu_resume_temperature_c: int = Field(default=65, ge=30, le=100)
+    gpu_stop_temperature_c: int = Field(default=84, ge=50, le=100)
+    gpu_cooldown_timeout_seconds: float = Field(default=600.0, ge=0, le=3600)
     qwen_base_url: str = "http://127.0.0.1:1234/v1"
     qwen_model: str = Field(default="qwen2.5", min_length=1, max_length=200)
     qwen_timeout_seconds: float = Field(default=120.0, gt=0, le=600)
     qwen_api_key: str = ""
+    # Let the planning model reason before answering: several times slower on the GPU.
+    qwen_reasoning: bool = False
     blender_task_timeout_seconds: float = Field(default=180.0, gt=0, le=86400)
     blender_campaign_timeout_seconds: float = Field(default=86400.0, gt=0, le=86400)
     task_retry_limit: int = Field(default=3, ge=0, le=10)

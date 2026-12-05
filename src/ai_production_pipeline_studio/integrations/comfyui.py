@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import errno
 import json
+import logging
 import math
 import os
 import re
@@ -19,6 +20,8 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
+
+logger = logging.getLogger(__name__)
 
 
 class ComfyUIConnectionError(RuntimeError):
@@ -246,14 +249,15 @@ def load_workflow_spec(path: Path) -> ComfyWorkflowSpec:
 
 
 def _parse_profile(value: object) -> tuple[str | None, str | None]:
-    """Read the optional marker that groups draft and full versions of one workflow."""
+    """Read the optional marker that groups the quality versions of one workflow."""
     if value is None:
         return None, None
     family = value.get("family") if isinstance(value, dict) else None
     quality = value.get("quality") if isinstance(value, dict) else None
-    if not isinstance(family, str) or not family or quality not in {"draft", "full"}:
+    if not isinstance(family, str) or not family or quality not in {"draft", "standard", "full"}:
         raise ComfyUIConnectionError(
-            "Workflow profile needs a family name and a quality of 'draft' or 'full'.",
+            "Workflow profile needs a family name and a quality of 'draft', 'standard' "
+            "or 'full'.",
             category="invalid_workflow",
         )
     return family, quality
@@ -534,6 +538,17 @@ class ComfyUIClient:
                 category="workflow_rejected",
             )
         return prompt_id
+
+    def unload_models(self) -> bool:
+        """Ask ComfyUI to move its models out of GPU memory before the next job."""
+        try:
+            self._request_json(
+                "POST", "/free", body={"unload_models": True}, expect_json=False
+            )
+        except (ComfyUIConnectionError, HTTPError, URLError, OSError, ValueError) as exc:
+            logger.info("ComfyUI did not free its models: %s", exc)
+            return False
+        return True
 
     def upload_image(self, path: Path, name: str) -> str:
         """Copy a picture into ComfyUI's input folder and return the name a workflow uses."""
